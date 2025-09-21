@@ -20,7 +20,7 @@ const (
 
 // The MemberInfo is encapsulation type, representing the reflection
 // information of any member in an object, such as fields, methods,
-// properties(special member, see comments on IPROP__ relate interface
+// properties(special member, see comments on Property relate interface
 // for details), etc.
 type MemberInfo interface {
 	Name() string
@@ -304,7 +304,7 @@ func (p *_parameterInfo) ParameterType() Type {
 
 // PropertyInfo represents the property information of an object.
 //
-// The methods encapsulated by the IPROP_*[T] interface are treated as property.
+// The methods encapsulated by the Property[T] interface are treated as property.
 //
 // Create by 2022-3-17
 type PropertyInfo interface {

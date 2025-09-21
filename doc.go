@@ -137,12 +137,12 @@
 //
 // # Definition and implementation of property
 //
-// Used to simulate automatic property, talking IPROP__[T] as an example only:
+// Used to simulate automatic property, talking Property[T] as an example only:
 //
 //	// simulate automatic property using method of object
-//	func (t *SomeObject) Name() IPROP__[string] {
-//	    // using PROP__FACTORY(getter, setter) to create instance of IPROP__[string]
-//	    return PROP__FACTORY(func() string {
+//	func (t *SomeObject) Name() Property[string] {
+//	    // using PropertyFactory(getter, setter) to create instance of Property[string]
+//	    return PropertyFactory(func() string {
 //	        // getter
 //	        return t.name
 //	    }, func(s string) {
@@ -235,9 +235,8 @@
 // CtorInfo,
 // PropertyInfo,
 // IServiceProvider,
-// IPROP__[T],
-// PROP__[T],
-// PROP__FACTORY[T],
+// Property[T],
+// PropertyFactory[T],
 // A0 ~ A9,
 // F01 ~ F91,
 // F02 ~ F92,

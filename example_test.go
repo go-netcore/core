@@ -154,8 +154,8 @@ func ExampleMurmurHash() {
 
 var p string = ""
 
-func ExamplePROP__FACTORY() {
-	PROP__FACTORY(func() string {
+func ExamplePropertyFactory() {
+	PropertyFactory(func() string {
 		return p
 	}, func(t string) {
 		p = t
