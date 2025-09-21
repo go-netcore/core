@@ -1,0 +1,248 @@
+// Copyright (c) 2025 18lii. All rights reserved. Use of this
+// source code is governed by Apache-style license that can
+// be found in the LICENSE file.
+
+// Package core provides underlying support for program to retrieve type
+// information and manipulate objects at runtime.
+//
+// This package serves as the underlying kernel of the GO-NETCORE,
+// encapsulating the native reflection package 'reflect' and defining
+// the fundamental interfaces Type to dynamically create instances
+// at runtime. It reduces reflection complexity while providing foundational
+// support for dependency injection, making the implementation of the
+// IoC possible.
+//
+// # Regulation
+//
+//  1. The object must have a constructor.
+//  2. In the methods of an object, any method named with the 'Ctor' prefix is considered a constructor.
+//  3. Any object must implement at least one parameterless constructor method prefixed with 'Ctor' as its default constructor.
+//
+// # The Type interface and implementation
+//
+// An instance of the Type interface can only be obtained via TypeOf<T>
+// or GetType():
+//
+//	// instantiate object
+//	var obj_instance *SomeObject = &SomeObject{}
+//
+//	// get an instance of Type interface by an object type
+//	var typ Type = TypeOf[*SomeObject]()
+//
+//	// get an instance of Type interface by an object instance
+//	var typ Type = GetType(obj_instance)
+//
+// Operate object fields in a reflective manner by the FieldInfo interface:
+//
+//	// get the field information by a specified name
+//	var field FieldInfo = typ.GetField(<field_name>)
+//
+//	// get the field value from a specified instance of the type represented by variable 'typ'
+//	var v any = field.GetValue(obj_instance)
+//
+//	// set the field value to a specified instance of the type represented by variable 'typ'
+//	field.SetValue(obj_instance, <some_value>)
+//
+//	// get the tag of the field represents by variable 'field'
+//	var tag reflect.StructTag = field.Tag()
+//
+// Operate object methods in a reflective manner by the MethodInfo interface:
+//
+//	// get the method information by the specified name
+//	mth, ok := typ.GetMethod(<method_name>)
+//
+//	// call method of the specified instance of the type represented by variable 'typ'
+//	var results []any = mth.Call(obj_instance, []any{<matching_arguments>})
+//
+// Other operations are similar, see the comments of Type interface.
+//
+// # Overview of 'Constructor'
+//
+// The constructors in this project are a set of methods belong to objects,
+// they have special name prefixes.
+//
+// Any object must implement at least one parameterless constructor method
+// prefixed with 'Ctor' as its default constructor. Failure to comply with
+// regulations will result in failure when creating instances by New[T]() or
+// CreateInstance(), as constructor dependencies are fundamental throughout
+// the project. Constructor dependencies are non-negotiable in this project.
+//
+// Define the constructor like this:
+//
+//	// declare struct
+//	type SomeObject struct {
+//	    id    int
+//	    name  string
+//	}
+//
+//	// default constructor, cannot have any parameter
+//	func(t *SomeObject) Ctor() {
+//	    // You can initialize public/private fields here, but the receiver must be a pointer
+//	    id = 1
+//	    name = "example"
+//	}
+//
+//	// constructor with parameter
+//	func(t *SomeObject) CtorName(name string) {
+//	    // initialize the corresponding fields
+//	    t.name = name
+//	}
+//
+// # Dynamically create instances
+//
+// Create the 'SomeObject' instance by New[T]()
+//
+//	// using pointer type
+//	var instance *SomeObject = New[*SomeObject]("test")
+//	// automatically called the constructor with parameter list (string)
+//	fmt.Printf("id is %d; name is %s", instance.id, instance.name)// "id is 1; name is test"
+//
+//	// using value type
+//	var instance SomeObject = New[SomeObject]("test1")
+//	// automatically called the constructor with parameter list (string)
+//	fmt.Printf("id is %d; name is %s", instance.id, instance.name)// "id is 1; name is test1"
+//
+// Create the 'SomeObject' instance by CreateInstance()
+//
+//	// using pointer type
+//	var instance any = CreateInstance(TypeOf[*SomeObject](), "other")
+//	// automatically called the constructor with parameter list (string)
+//	fmt.Printf("id is %d; name is %s", instance.id, instance.name)// "id is 1; name is other"
+//
+//	// using value type
+//	var instance any = CreateInstance(TypeOf[*SomeObject](), "other")
+//	// automatically called the constructor with parameter list (string)
+//	fmt.Printf("id is %d; name is %s", instance.id, instance.name)// "id is 1; name is other"
+//
+// When an object does not have a default constructor or provided parameters
+// don't match the constructor parameter list, an exception will be thrown.
+//
+// # Caution!!!
+//
+// CreateInstance and New[T] are implemented based on reflection, which
+// introduce performance overhead. So, extra caution should be taken when
+// using them at runtime.
+//
+// # The core specifications for dependency injection
+//
+// Considering the intrinsic relationship between dependency injection and
+// reflection, a formal definition of dependency injection container is
+// provided through the API IServiceProvider, which will be implemented
+// by external extensions.
+//
+//	var services IServiceProvider
+//
+//	// get a service from container
+//	obj, ok := services.GetService(TypeOf[<some_object_pointer_or_value>]())
+//
+// # Definition and implementation of property
+//
+// Used to simulate automatic property, talking IPROP__[T] as an example only:
+//
+//	// simulate automatic property using method of object
+//	func (t *SomeObject) Name() IPROP__[string] {
+//	    // using PROP__FACTORY(getter, setter) to create instance of IPROP__[string]
+//	    return PROP__FACTORY(func() string {
+//	        // getter
+//	        return t.name
+//	    }, func(s string) {
+//	        // setter
+//	        t.name = s
+//	    })
+//	}
+//
+//	obj := &SomeObject{}
+//
+//	// set value by setter
+//	obj.Name.Set("my_name")
+//
+//	// get value by getter
+//	name := obj.Name.Get()
+//
+//	fmt.Println(name) // "my_name"
+//
+// # Expression A0 ~ A9
+//
+// A0 ~ A9 is the delegation of 1 to 9 input parameters, and it can be converted
+// to EVENT_AX using the Add method:
+//
+//	var a1 A1[string] = func(str string) {
+//		fmt.Println(str)
+//	}
+//	a1("some_string") // output: "some_string"
+//
+// # Expression F01 ~ F91 and F02 ~ F92
+//
+// F01 ~ F91 and F02 ~ F92 is the delegation of 1 to 9 input parameters, 1 to 2
+// output parameter:
+//
+//	var f22 F22 = func(p1, p2 int) (string, bool) {
+//	    r := p1 + p2
+//	    return fmt.Sprintf("%d + %d = %d", p1, p2, r), true
+//	}
+//
+//	str, ok := f22(1, 2)
+//
+//	if ok {
+//	    fmt.Printf(str) // output: "1 + 2 = 3"
+//	}
+//
+// # Event EVENT_A0 ~ EVENT_A9
+//
+// The EVENT_A<x> interface only can be generated by methods (e.g., A0.Add(), A1.Add(), ..., A9.Add())
+// are executed sequentially in the order they were registered:
+//
+//	var a2 A2[int, string] = func(i int, s string) {
+//	    fmt.Printf("Print '%s' %d times...", s, i)
+//	}
+//	var e2 EVENT_A2[int, string] = a2.Add(func(i int, s string) {
+//	    for index := 0; index < i; index++ {
+//		    fmt.Println(s)
+//	    }
+//	    fmt.Println("completed")
+//	})
+//	e2.Invoke(2, "hello world")
+//	// the output prints 'hello world' 2 times:
+//	//
+//	// hello world
+//	// hello world
+//	// completed
+//
+// # Structure:
+//
+//	core/                 # underlying implementation
+//	  ├── caching/        # abstract definition of cache
+//	  ├── collection/     # definition and implementation of collection related interfaces
+//	  │     ├── btree/    # implementation of binary tree(for Experimental Use)
+//	  │     └── generic/  # the implementation of a universal collection data structure.
+//	  ├── guid/           # generate globally unique identifiers
+//	  ├── IO/             # wrapper of I/O stream
+//	  ├── logging/        # implementation of log basic components
+//	  └── threading/      # thread-safe pseudo-multithreading implementation
+//
+// # Off topic
+//
+// Some methods in the package are implemented using assembly to improve
+// performance, and have been coded using a general CPU architecture as
+// much as possible. If there are any incompatible situations, please
+// submit the issue. Thanks a lot !^_^
+//
+// # Core Object
+//
+// Type,
+// FieldInfo,
+// MethodInfo,
+// CtorInfo,
+// PropertyInfo,
+// IServiceProvider,
+// IPROP__[T],
+// PROP__[T],
+// PROP__FACTORY[T],
+// A0 ~ A9,
+// F01 ~ F91,
+// F02 ~ F92,
+// EVENT_A0 ~ EVENT_A9,
+// Object[T]
+package core
+
+// @ Create by 18lii 2021-11-7
