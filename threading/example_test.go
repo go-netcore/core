@@ -155,7 +155,7 @@ func ExampleNewThreadParameterizedA9() {
 
 func ExampleNewThreadQueueLocal() {
 	// declare instance
-	threadLocal := NewThreadQueueLocal(10<<1024, time.Second*10, time.Second*1800)
+	threadLocal := NewThreadQueueLocal(10<<10, time.Second*1800)
 
 	// enqueue work by delegation
 	threadLocal.QueueWorkItem(func(a ...any) {
@@ -163,11 +163,6 @@ func ExampleNewThreadQueueLocal() {
 	}, func(err error) {
 		fmt.Println(err.Error())
 	}, "p1", 1)
-}
-
-func ExampleSetWorkPoolMaxThread() {
-	// set the maximum number of threads allowed by the thread pool
-	SetWorkPoolMaxThread(1<<16 - 1) // 65535
 }
 
 func ExampleQueueWorkItem() {
@@ -198,7 +193,7 @@ func ExampleRunTaskA2() {
 }
 
 func ExampleRunTaskA3() {
-	RunTaskA3(func(t1 string, t2 int, t3 any) {
+	RunTaskA3(func(t1 string, t2 int, t3 []int) {
 		// do something...
 	}, nil, "string", 1, []int{2, 3})
 }
@@ -341,35 +336,34 @@ func ExampleContinueWith() {
 func ExampleWaitAny() {
 	w1 := CreateEventWaitHandle(Auto)
 	w2 := CreateEventWaitHandle(Auto)
+	done := make(chan struct{})
 	go func(ww []WaitHandle) {
-		//do something...
-
-		// wait continuously until there is a signal
+		defer close(done)
 		WaitAny(ww, -1)
 		fmt.Println("some semaphore completed")
 	}([]WaitHandle{w1, w2})
 
-	// set signal
 	w1.Set()
-	// output: "some semaphore completed"
+	<-done
+	// Output:
+	// some semaphore completed
 }
 
 func ExampleWaitAll() {
 	w1 := CreateEventWaitHandle(Auto)
 	w2 := CreateEventWaitHandle(Auto)
+	done := make(chan struct{})
 	go func(ww []WaitHandle) {
-		//do something...
-
-		// wait continuously until there is a signal
+		defer close(done)
 		WaitAll(ww, -1)
 		fmt.Println("all semaphore completed")
 	}([]WaitHandle{w1, w2})
 
-	// set #1, not output
 	w1.Set()
-	// set #2
 	w2.Set()
-	// output: "completed"
+	<-done
+	// Output:
+	// all semaphore completed
 }
 
 func ExampleCreateEventWaitHandle() {
@@ -379,7 +373,7 @@ func ExampleCreateEventWaitHandle() {
 		//do something...
 
 		// wait continuously until there is a signal
-		ww.WaitOne(-1)
+		<-ww.WaitOne(-1)
 		fmt.Println("completed")
 	}(w)
 

@@ -8,66 +8,76 @@ import (
 	"strconv"
 	"sync"
 	"time"
-	_ "unsafe"
 )
 
 const (
-	snowMax int64 = int64(-1) ^ (int64(-1) << 12)
-	nodeMax int64 = int64(-1) ^ (int64(-1) << 5)
+	snowMax int64 = 1<<12 - 1
+	nodeMax int64 = 1<<5 - 1
 )
 
-var sid *Snowflake
-
-func init() {
-	sid = &Snowflake{_locker: &sync.Mutex{}}
+type snowflakeState struct {
+	sequence int64
+	last     int64
 }
 
+type snowflakeKey struct {
+	worker  int64
+	machine int64
+}
+
+var snowflakeLocker sync.Mutex
+var snowflakeStates = make(map[snowflakeKey]*snowflakeState)
+
+// Snowflake is an immutable generated ID snapshot.
 type Snowflake struct {
-	_locker *sync.Mutex
-	_sequ64 int64
-	_last64 int64
-	_work64 int64
-	_mach64 int64
+	_value uint64
 }
 
-func (t Snowflake) new(workerId, machineId int64) Snowflake {
-	t._locker.Lock()
-	defer t._locker.Unlock()
-	t._work64 = workerId
-	t._mach64 = machineId
-	now := time.Now().UnixNano() / 1e6
-	if now < t._last64 {
-		panic("time stamp backwards error")
+// NewSnowFlake creates a new immutable Snowflake ID. Worker and machine IDs
+// must be in the inclusive range [0, 31].
+func NewSnowFlake(workerId, machineId int64) *Snowflake {
+	if workerId < 0 || workerId > nodeMax {
+		panic("workerId must be between 0 and 31")
 	}
-	if t._last64 == now {
-		t._sequ64 = (t._sequ64 + 1) & guidMax
-		if t._sequ64 == 0 {
-			for now <= t._last64 {
-				now = time.Now().UnixNano() / 1e6
+	if machineId < 0 || machineId > nodeMax {
+		panic("machineId must be between 0 and 31")
+	}
+	key := snowflakeKey{worker: workerId, machine: machineId}
+	now := time.Now().UnixMilli()
+
+	snowflakeLocker.Lock()
+	state := snowflakeStates[key]
+	if state == nil {
+		state = &snowflakeState{}
+		snowflakeStates[key] = state
+	}
+	if now < state.last {
+		now = state.last
+	}
+	if now == state.last {
+		state.sequence = (state.sequence + 1) & snowMax
+		if state.sequence == 0 {
+			for now <= state.last {
+				time.Sleep(time.Millisecond)
+				now = time.Now().UnixMilli()
 			}
 		}
 	} else {
-		t._sequ64 = 0
+		state.sequence = 0
 	}
-	t._last64 = now
-	return t
+	state.last = now
+	value := uint64((now << 22) | (machineId << 17) | (workerId << 12) | state.sequence)
+	snowflakeLocker.Unlock()
+
+	return &Snowflake{_value: value}
 }
 
-func (t Snowflake) ToUint64() uint64 {
-	return uint64((t._last64 << 22) | (t._mach64 << 17) | (t._work64 << 12) | t._sequ64)
+// ToUint64 returns the Snowflake ID as an unsigned integer.
+func (t *Snowflake) ToUint64() uint64 {
+	return t._value
 }
 
-func (t Snowflake) ToString() string {
-	return strconv.FormatUint(t.ToUint64(), 10)
-}
-
-//go:linkname newSnowFlake github.com/go-netcore/core/guid.NewSnowFlake
-func newSnowFlake(workerId, machineId int64) Snowflake {
-	if workerId > nodeMax {
-		panic("workerId cannot great than 31!")
-	}
-	if machineId > nodeMax {
-		panic("machineId cannot great than 31!")
-	}
-	return sid.new(workerId, machineId)
+// ToString returns the Snowflake ID as a decimal string.
+func (t *Snowflake) ToString() string {
+	return strconv.FormatUint(t._value, 10)
 }

@@ -14,87 +14,102 @@ package threading
 //***************************************************************************
 
 import (
+	"reflect"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
 // WaitHandle provides operations of wait-handle.
 type WaitHandle interface {
-	// WaitOne waits for a signal, blocks until a signal is received or
-	// timeout, and returns a boolean value indicating whether the signal
-	// is valid. Both valid and invalid signals are treated as signals.
+	// WaitOne returns immediately with a buffered channel that receives one
+	// boolean result when the handle is signaled or the timeout expires.
+	// The boolean indicates whether the signal is valid; both valid and
+	// invalid results are delivered exactly once.
 	//
 	// Parameter 'millisecond' is timeout setting
 	//
-	// If a signal is received within the timeout period, return signal;
-	// otherwise, return false. If the timeout value is less than 0, it
-	// means waiting indefinitely for a signal. When the value is 0, it
-	// indicates an immediate timeout, and false is returned.
+	// If the timeout value is less than 0, the returned channel waits
+	// indefinitely for a signal. When the value is 0, the current state is
+	// sampled immediately and false is returned on timeout. Callers must
+	// receive from the returned channel to release the waiter.
 	WaitOne(millisecond int) <-chan bool
 }
 
-// WaitAny wait for any signal, keep blocking. The return value is
-// whether the signal is valid;
+type cancellableWaitHandle interface {
+	waitCancelable(millisecond int) (<-chan bool, func())
+}
+
+// WaitAny waits until at least one handle is signaled or the timeout expires.
 //
-// Both valid/invalid signals are considered as having a signal.
-//
-// 'handles' is wait handle collection;
-//
-// 'millisecond' is timeout setting, in milliseconds.
+// Nil handles are ignored. An empty collection returns false. A negative
+// timeout waits indefinitely.
 func WaitAny(handles []WaitHandle, millisecond int) bool {
-	ok := make(chan bool, 1)
-	ch := make(chan struct{}, len(handles)-1)
+	channels, cancels := prepareWaits(handles, millisecond)
+	defer cancelWaits(cancels)
+	if len(channels) == 0 {
+		return false
+	}
+	cases := make([]reflect.SelectCase, len(channels))
+	for i, ch := range channels {
+		cases[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)}
+	}
+	_, value, _ := reflect.Select(cases)
+	return value.Bool()
+}
+
+// WaitAll waits until all handles are signaled or their timeout expires.
+//
+// Nil handles are ignored. An empty collection returns true. A negative
+// timeout waits indefinitely. The result is true only when every received
+// signal is valid.
+func WaitAll(handles []WaitHandle, millisecond int) bool {
+	channels, cancels := prepareWaits(handles, millisecond)
+	defer cancelWaits(cancels)
+	if len(channels) == 0 {
+		return true
+	}
+
+	remaining := make([]reflect.SelectCase, len(channels))
+	for i, ch := range channels {
+		remaining[i] = reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ch)}
+	}
+	allValid := true
+	for len(remaining) > 0 {
+		chosen, value, _ := reflect.Select(remaining)
+		if !value.Bool() {
+			allValid = false
+		}
+		remaining = append(remaining[:chosen], remaining[chosen+1:]...)
+	}
+	return allValid
+}
+
+func prepareWaits(handles []WaitHandle, millisecond int) ([]<-chan bool, []func()) {
+	channels := make([]<-chan bool, 0, len(handles))
+	cancels := make([]func(), 0, len(handles))
 	for _, handle := range handles {
 		if handle == nil {
 			continue
 		}
-		go func(h WaitHandle, o chan bool, c chan struct{}, size int) {
-			select {
-			case o <- <-h.WaitOne(millisecond):
-				for i := 0; i < size-1; i++ {
-					c <- struct{}{}
-				}
-				return
-			case <-c:
-				return
-			}
-		}(handle, ok, ch, len(handles))
-	}
-	return <-ok
-}
-
-// WaitAll wait for all signal, keep blocking. The return value is
-// whether the signal is valid;
-//
-// Both valid/invalid signals are considered as having a signal.
-//
-// 'handles' is wait handle collection;
-//
-// 'millisecond' is timeout setting, in milliseconds.
-func WaitAll(handles []WaitHandle, millisecond int) bool {
-	size := len(handles)
-	all := make(chan bool, size)     /* 创建等待句柄信号队列 */
-	for _, handle := range handles { /* 遍历等待句柄集合 */
-		if handle == nil {
+		if wait, ok := handle.(cancellableWaitHandle); ok {
+			ch, cancel := wait.waitCancelable(millisecond)
+			channels = append(channels, ch)
+			cancels = append(cancels, cancel)
 			continue
 		}
-		go func(h WaitHandle, e chan bool) {
-			all <- <-h.WaitOne(millisecond) /* 协程委托等待句柄有信号，并入列 */
-		}(handle, all)
+		ch := make(chan bool, 1)
+		go func() {
+			ch <- <-handle.WaitOne(millisecond)
+		}()
+		channels = append(channels, ch)
+		cancels = append(cancels, func() {})
 	}
+	return channels, cancels
+}
 
-	count := 0 /* 初始化有信号的等待句柄数量 */
-	for {
-		select {
-		case <-all:
-			count++ /* 有信号时，完成数自增 */
-			if count == size {
-				return true /* 当完成数与等待句柄集合元素数一致时，全部完成标识入列 */
-			}
-		case <-time.After(time.Millisecond * time.Duration(millisecond)):
-			return false
-		}
+func cancelWaits(cancels []func()) {
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 
@@ -118,16 +133,17 @@ const (
 
 // EventWaitHandle define the basic behavior of wait-handle for semaphores.
 type EventWaitHandle interface {
-	// WaitOne waits for a signal, blocks until a signal is received or
-	// timeout, and returns a boolean value indicating whether the signal
-	// is valid. Both valid and invalid signals are treated as signals.
+	// WaitOne returns immediately with a buffered channel that receives one
+	// boolean result when the handle is signaled or the timeout expires.
+	// The boolean indicates whether the signal is valid; both valid and
+	// invalid results are delivered exactly once.
 	//
 	// Parameter 'millisecond' is timeout setting
 	//
-	// If a signal is received within the timeout period, return signal;
-	// otherwise, return false. If the timeout value is less than 0, it
-	// means waiting indefinitely for a signal. When the value is 0, it
-	// indicates an immediate timeout, and false is returned.
+	// If the timeout value is less than 0, the returned channel waits
+	// indefinitely for a signal. When the value is 0, the current state is
+	// sampled immediately and false is returned on timeout. Callers must
+	// receive from the returned channel to release the waiter.
 	WaitOne(millisecond int) <-chan bool
 	// Set the semaphore to signal, the signal is valid
 	Set()
@@ -135,77 +151,151 @@ type EventWaitHandle interface {
 	Reset()
 }
 
+type eventWaiter struct {
+	ch    chan bool
+	timer *time.Timer
+	done  bool
+}
+
 type event struct {
-	_mode   WaitHandleResetMode
-	_signal chan bool
-	_state  atomic.Bool
-	_locker sync.Mutex
+	_mode    WaitHandleResetMode
+	_state   bool
+	_failed  bool
+	_locker  sync.Mutex
+	_waiters map[*eventWaiter]struct{}
 }
 
 func (t *event) WaitOne(millisecond int) <-chan bool {
-	t._locker.Lock()
-	defer t._locker.Unlock()
-	if t._state.Load() { /* 判断信号量当前的状态 */
-		if t._mode {
-			t._state.Swap(false)
+	return t.wait(millisecond)
+}
+
+func (t *event) wait(millisecond int) <-chan bool {
+	ch, _ := t.waitCancelable(millisecond)
+	return ch
+}
+
+func (t *event) waitCancelable(millisecond int) (<-chan bool, func()) {
+	ch := make(chan bool, 1)
+	if millisecond == 0 {
+		t._locker.Lock()
+		if t._state {
+			if t._mode == Auto {
+				t._state = false
+			}
+			ch <- true
+		} else if t._failed {
+			if t._mode == Auto {
+				t._failed = false
+			}
+			ch <- false
 		} else {
-			r := make(chan bool, 1)
-			r <- true
-			return r /* 自动模式，有信号，则直接返回true */
+			ch <- false
 		}
+		t._locker.Unlock()
+		return ch, func() {}
 	}
-	if millisecond < 0 { /* 判断超时参数是否有效 */
-		signaled := <-t._signal /* timeout无效时，等待句柄通道消息，由Set()或Reset()方法提供 */
-		if signaled {           /* 判断句柄通道中消息的布尔值 */
-			if t._mode {
-				t._state.Swap(false) /* 若当前信号量为自动模式，则对信号量的状态进行复位 */
-			}
+
+	t._locker.Lock()
+	if t._state {
+		if t._mode == Auto {
+			t._state = false
 		}
-		r := make(chan bool, 1)
-		r <- signaled
-		return r /* 返回信号量等待结果 */
-	} else {
-		select {
-		case signaled := <-t._signal: /* 等待句柄消息通道，由Set()或Reset()方法提供 */
-			if signaled {
-				if t._mode {
-					t._state.Swap(false)
-				}
-			}
-			r := make(chan bool, 1)
-			r <- signaled
-			return r
-		case <-time.After(time.Millisecond * time.Duration(millisecond)): /* 等待取消令牌超时信号 */
-			if t._mode {
-				t._state.Swap(false)
-			}
-			r := make(chan bool, 1)
-			r <- false
-			return r
+		ch <- true
+		t._locker.Unlock()
+		return ch, func() {}
+	}
+	if t._failed {
+		if t._mode == Auto {
+			t._failed = false
 		}
+		ch <- false
+		t._locker.Unlock()
+		return ch, func() {}
+	}
+	if t._waiters == nil {
+		t._waiters = make(map[*eventWaiter]struct{})
+	}
+	waiter := &eventWaiter{ch: ch}
+	t._waiters[waiter] = struct{}{}
+	if millisecond > 0 {
+		waiter.timer = time.AfterFunc(time.Duration(millisecond)*time.Millisecond, func() {
+			t.timeout(waiter)
+		})
+	}
+	t._locker.Unlock()
+
+	return ch, func() {
+		t._locker.Lock()
+		t.cancelLocked(waiter)
+		t._locker.Unlock()
+	}
+}
+
+func (t *event) timeout(waiter *eventWaiter) {
+	t._locker.Lock()
+	t.resolveLocked(waiter, false)
+	t._locker.Unlock()
+}
+
+func (t *event) cancelLocked(waiter *eventWaiter) {
+	if waiter.done {
+		return
+	}
+	waiter.done = true
+	delete(t._waiters, waiter)
+	if waiter.timer != nil {
+		waiter.timer.Stop()
+	}
+}
+
+func (t *event) resolveLocked(waiter *eventWaiter, value bool) {
+	if waiter.done {
+		return
+	}
+	t.cancelLocked(waiter)
+	waiter.ch <- value
+}
+
+func (t *event) resolveAllLocked(value bool) {
+	for waiter := range t._waiters {
+		t.resolveLocked(waiter, value)
 	}
 }
 
 func (t *event) Set() {
-	t._state.Store(true)
-	select {
-	case <-t._signal:
-	default:
-		t._signal <- true
+	t._locker.Lock()
+	defer t._locker.Unlock()
+	t._failed = false
+	if t._mode == Auto {
+		for waiter := range t._waiters {
+			t.resolveLocked(waiter, true)
+			return
+		}
+		t._state = true
+		return
 	}
+	t._state = true
+	t.resolveAllLocked(true)
+}
+
+func (t *event) fail() {
+	t._locker.Lock()
+	defer t._locker.Unlock()
+	t._state = false
+	t._failed = true
+	t.resolveAllLocked(false)
 }
 
 func (t *event) Reset() {
-	t._state.Store(false)
-	select {
-	case <-t._signal:
-	default:
-		t._signal <- false
-	}
+	t._locker.Lock()
+	defer t._locker.Unlock()
+	t._state = false
+	t._failed = false
+	t.resolveAllLocked(false)
 }
 
 // CreateEventWaitHandle create a waiting handle instance, parameter 'mode' is waiting mode,
 // auto or manual.
 func CreateEventWaitHandle(mode WaitHandleResetMode) EventWaitHandle {
-	return &event{_mode: mode, _signal: make(chan bool, 1)}
+	return &event{_mode: mode}
 }

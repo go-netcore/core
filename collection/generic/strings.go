@@ -18,11 +18,7 @@ import (
 type StringValue string
 
 func (t StringValue) CompareTo(target StringValue) int {
-	cpr := int32(core.MurmurHash([]byte(t)) - core.MurmurHash([]byte(target)))
-	if cpr == 0 {
-		return 0
-	}
-	return int((^((cpr ^ -0x80000000) >> 30)) | 1)
+	return strings.Compare(string(t), string(target))
 }
 
 func (t StringValue) GetHashCode() uint32 { return core.MurmurHash([]byte(t)) }

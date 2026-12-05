@@ -2,8 +2,7 @@
 // source code is governed by Apache-style license that can
 // be found in the LICENSE file.
 
-// Package core provides underlying support for program to retrieve type
-// information and manipulate objects at runtime.
+// Package core provides underlying support for GO-NETCORE framework.
 //
 // This package serves as the underlying kernel of the GO-NETCORE,
 // encapsulating the native reflection package 'reflect' and defining
@@ -12,7 +11,22 @@
 // support for dependency injection, making the implementation of the
 // IoC possible.
 //
-// # Regulation
+// # Structure:
+//
+//	core/                 # underlying implementation
+//	  ├── caching/        # abstract definition of cache
+//	  ├── collection/     # definition and implementation of collection related interfaces
+//	  │     ├── btree/    # implementation of binary tree(for Experimental Use)
+//	  │     └── generic/  # the implementation of a universal collection data structure.
+//	  ├── guid/           # generate globally unique identifiers
+//	  ├── IO/             # wrapper of I/O stream
+//	  ├── logging/        # implementation of log basic components
+//	  └── threading/      # thread-safe pseudo-multithreading implementation
+//
+// The current document is a brief description of the core package. Please refer to
+// the corresponding document for details of the sub package。
+//
+// # Requirement
 //
 //  1. The object must have a constructor.
 //  2. In the methods of an object, any method named with the 'Ctor' prefix is considered a constructor.
@@ -78,8 +92,8 @@
 //	// default constructor, cannot have any parameter
 //	func(t *SomeObject) Ctor() {
 //	    // You can initialize public/private fields here, but the receiver must be a pointer
-//	    id = 1
-//	    name = "example"
+//	    t.id = 1
+//	    t.name = "example"
 //	}
 //
 //	// constructor with parameter
@@ -207,18 +221,6 @@
 //	// hello world
 //	// hello world
 //	// completed
-//
-// # Structure:
-//
-//	core/                 # underlying implementation
-//	  ├── caching/        # abstract definition of cache
-//	  ├── collection/     # definition and implementation of collection related interfaces
-//	  │     ├── btree/    # implementation of binary tree(for Experimental Use)
-//	  │     └── generic/  # the implementation of a universal collection data structure.
-//	  ├── guid/           # generate globally unique identifiers
-//	  ├── IO/             # wrapper of I/O stream
-//	  ├── logging/        # implementation of log basic components
-//	  └── threading/      # thread-safe pseudo-multithreading implementation
 //
 // # Off topic
 //

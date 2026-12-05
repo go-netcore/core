@@ -13,8 +13,6 @@ package collection
 //*
 //***************************************************************************
 
-import "unsafe"
-
 // IEnumerable provides the basic operation for collections
 type IEnumerable[T any] interface {
 	// GetEnumerator get the enumerator of the current collection.
@@ -27,15 +25,13 @@ type IEnumerable[T any] interface {
 
 // AsEnumerable convert slice to IEnumerable [T] interface type.
 func AsEnumerable[T any](collection ...T) IEnumerable[T] {
-	r := &enumerable[T]{}
-	*(*enumerable[T])(unsafe.Pointer(r)) = append(*r, collection...)
-	return *r
+	return enumerable[T](append([]T(nil), collection...))
 }
 
 // Select each element of a sequence into a new form
 func Select[T any, TResult any](source IEnumerable[T], selector func(T) TResult) IEnumerable[TResult] {
 	e := source.GetEnumerator()
-	t := make([]TResult, source.Count())
+	t := make([]TResult, 0, source.Count())
 	for e.MoveNext() {
 		t = append(t, selector(e.Current()))
 	}
@@ -45,7 +41,7 @@ func Select[T any, TResult any](source IEnumerable[T], selector func(T) TResult)
 // Where filter a sequence of values based on predicate.
 func Where[T any](source IEnumerable[T], predicate func(T) bool) IEnumerable[T] {
 	e := source.GetEnumerator()
-	t := make([]T, source.Count())
+	t := make([]T, 0, source.Count())
 	for e.MoveNext() {
 		c := e.Current()
 		if predicate(c) {
@@ -74,5 +70,5 @@ func (t enumerable[T]) Count() int {
 }
 
 func (t enumerable[T]) ToArray() []T {
-	return t
+	return append([]T(nil), t...)
 }

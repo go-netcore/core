@@ -18,10 +18,10 @@ package core
 //***************************************************************************
 
 import (
+	"fmt"
 	"reflect"
 	"runtime"
 	"strings"
-	"unsafe"
 )
 
 // The Type is object type information interface, contains basic information
@@ -143,7 +143,7 @@ type Type interface {
 	ToString() string
 }
 
-var __ctor_ string
+var __ctor_ = "Ctor"
 
 type _type struct {
 	guid                uint32
@@ -199,7 +199,10 @@ func (t *_type) CompareTo(target Type) int {
 func (t *_type) ToString() string { return t.fullName }
 
 func (t *_type) ReferenceEquals(target Type) bool {
-	return t.ptr == target.Pointer()
+	if target == nil {
+		return false
+	}
+	return t.reflectionReference == target.ReflectionReference()
 }
 
 func (t *_type) GetField(name string) (FieldInfo, bool) {
@@ -217,7 +220,15 @@ func (t *_type) GetField(name string) (FieldInfo, bool) {
 	}
 }
 
-func (t *_type) GetElementType() Type { return _typeof(t.declaringReference, &_type{}) }
+func (t *_type) GetElementType() Type {
+	typ := t.ReflectionReference()
+	switch typ.Kind() {
+	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Chan, reflect.Map:
+		return _typeof(typ.Elem(), &_type{})
+	default:
+		return nil
+	}
+}
 
 func (t *_type) GetFields() []FieldInfo {
 	rtyp := t.DeclaringReference()
@@ -382,32 +393,147 @@ func (t *_type) CreateInstance(args ...any) any {
 	return _create(t, args)
 }
 
-// retrieve hash code
-// Create by 18lii 2021-11-13
-type _hash struct {
-	size    uintptr /* 类型大小 */
-	ptrdata uintptr /* 类型中可包含指针的字节数 */
-	hash    uint32  /* 类型的hash值 */
-}
-
-type empty struct {
-	typ *_hash
-}
-
 // GetHashCode retrieve the hash code of any instance object and return a uint32 type hash code.
-func GetHashCode(obj any) uint32 { return (*(*empty)(unsafe.Pointer(&obj))).typ.hash }
+func GetHashCode(obj any) uint32 {
+	typ := reflect.TypeOf(obj)
+	if typ == nil {
+		__panic()
+	}
+	return _typeof(typ, &_type{}).hash
+}
 
 // Get pointer to instances of any type
-func _ptr(any) uintptr
+func _ptr(obj any) uintptr {
+	if obj == nil {
+		return 0
+	}
+	value := reflect.ValueOf(obj)
+	switch value.Kind() {
+	case reflect.Pointer, reflect.Chan, reflect.Func, reflect.Slice:
+		return value.Pointer()
+	default:
+		return 0
+	}
+}
 
 // Build an instance of packaged type information
-func _typeof(reflect.Type, *_type) *_type
+func _typeof(typ reflect.Type, result *_type) *_type {
+	if typ == nil {
+		__panic()
+	}
+	if result == nil {
+		result = &_type{}
+	}
+
+	result.declaringReference = typ
+	result.reflectionReference = typ
+	result.isStruct = false
+	result.isArray = false
+	result.isPointer = false
+	result.isInterface = false
+	result.isMap = false
+	result.isChan = false
+	result.isSlice = false
+	result.isFunc = false
+
+	reference := typ
+	if typ.Kind() == reflect.Pointer {
+		reference = typ.Elem()
+		result.isPointer = true
+		result.declaringReference = reference
+	}
+
+	result.reflectionType = typ.Kind()
+	switch reference.Kind() {
+	case reflect.Struct:
+		result.isStruct = true
+	case reflect.Array:
+		result.isArray = true
+	case reflect.Interface:
+		result.isInterface = true
+	case reflect.Map:
+		result.isMap = true
+	case reflect.Chan:
+		result.isChan = true
+	case reflect.Slice:
+		result.isSlice = true
+	case reflect.Func:
+		result.isFunc = true
+	}
+
+	result.name = reference.Name()
+	if result.name == "" {
+		result.name = reference.String()
+	}
+	if pkgPath := reference.PkgPath(); pkgPath != "" {
+		result.fullName = pkgPath + __separator + result.name
+	} else {
+		result.fullName = reference.String()
+	}
+	result.isGeneric = isGenericType(reference)
+	result.guid = MurmurHash([]byte(typeKey(typ)))
+	result.hash = result.guid
+	return result
+}
+
+func isGenericType(typ reflect.Type) bool {
+	switch typ.Kind() {
+	case reflect.Array, reflect.Chan, reflect.Map, reflect.Slice:
+		return false
+	}
+	return strings.Contains(typ.String(), "[")
+}
+
+func typeKey(typ reflect.Type) string {
+	if typ == nil {
+		return ""
+	}
+	switch typ.Kind() {
+	case reflect.Pointer:
+		return "*" + typeKey(typ.Elem())
+	case reflect.Slice:
+		return "[]" + typeKey(typ.Elem())
+	case reflect.Array:
+		return fmt.Sprintf("[%d]%s", typ.Len(), typeKey(typ.Elem()))
+	case reflect.Map:
+		return "map[" + typeKey(typ.Key()) + "]" + typeKey(typ.Elem())
+	case reflect.Chan:
+		return typ.String()
+	}
+	if pkgPath := typ.PkgPath(); pkgPath != "" {
+		return pkgPath + "." + typ.String()
+	}
+	return typ.String()
+}
 
 // Create any type instance corresponding to the Type interface type instance
-func _create(Type, []any) any
+func _create(typ Type, args []any) any {
+	if typ == nil {
+		__panic()
+	}
+	return createInstance(typ.ReflectionReference(), args)
+}
 
 // Create any type of instance
-func _new(reflect.Type, []any) any
+func _new(typ reflect.Type, args []any) any {
+	return createInstance(typ, args)
+}
+
+func createInstance(typ reflect.Type, args []any) any {
+	if typ == nil {
+		__panic()
+	}
+	isPointer := typ.Kind() == reflect.Pointer
+	if isPointer {
+		typ = typ.Elem()
+	}
+	value := reflect.New(typ)
+	__ctor(value, args)
+	if isPointer {
+		return value.Interface()
+	}
+	return value.Elem().Interface()
+}
 
 // Get reflect.Type sub type, reflect.Type.Elem()
 func __elem(p reflect.Type) reflect.Type {
@@ -472,16 +598,28 @@ func __ctor(value reflect.Value, args []any) reflect.Value {
 	}
 	if ctor, o := _typeof(value.Type(), &_type{ptr: value.Pointer()}).GetConstructor(ts); o { /* 获取此参数签名的构造器 */
 		returns := ctor.RuntimeMethodHandle().Func.Call(vs) /* 调用方法 */
-		result := make([]interface{}, len(returns))
-		if len(returns) > 0 { /* 判断返回值数量是否大于0 */
-			for i, v := range returns {
-				result[i] = v.Interface() /* 结果写入返回值集合 */
+		if len(returns) > 0 {
+			result := returns[0]
+			switch {
+			case value.Kind() == reflect.Pointer && result.Type().AssignableTo(value.Type().Elem()):
+				value.Elem().Set(result)
+			case result.Type().AssignableTo(value.Type()):
+				return result
 			}
 		}
+		return value
+		//result := make([]interface{}, len(returns))
+		//if len(returns) > 0 { /* 判断返回值数量是否大于0 */
+		//	for i, v := range returns {
+		//		result[i] = v.Interface() /* 结果写入返回值集合 */
+		//	}
+		//}
+	} else if len(args) == 0 {
+		return value
 	} else {
 		panic("arguments doesn't match any constructor or not have any constructor for " + value.Type().String()) /* 没有与参数列表匹配的构造器，抛出异常 */
 	}
-	return value
+
 }
 
 // GetType get the type information of any object instance and return an instance

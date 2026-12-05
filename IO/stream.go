@@ -20,7 +20,6 @@ import (
 	"github.com/go-netcore/core/threading"
 	"io"
 	"time"
-	"unsafe"
 )
 
 // Stream is integration interface for I/O operation.
@@ -83,11 +82,21 @@ func (t *StreamBase) CopyTo(writer io.Writer) (int64, error) {
 	return io.Copy(writer, t)
 }
 func (t *StreamBase) CopyToAsync(writer io.Writer, n int64, cancellationToken *threading.CancellationToken) threading.TaskAny[error] {
-	return threading.RunTaskF11(func(w io.Writer) error {
-		c, e := io.Copy(w, t)
-		*(*int64)(unsafe.Pointer(&n)) = c
-		return e
-	}, cancellationToken, writer)
+	if writer == nil {
+		return threading.FromResult(errors.New("writer cannot be nil"))
+	}
+	return threading.RunTaskF21(func(w io.Writer, count int64) error {
+		var err error
+		if count < 0 {
+			_, err = io.Copy(w, t)
+		} else {
+			_, err = io.CopyN(w, t, count)
+			if errors.Is(err, io.EOF) {
+				err = nil
+			}
+		}
+		return err
+	}, cancellationToken, writer, n)
 }
 func (t *StreamBase) Close() error {
 	return errors.New("not implemented")

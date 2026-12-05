@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"github.com/go-netcore/ginject"
 )
 
 type IExample interface {
@@ -24,8 +23,6 @@ func (t *Example) CtorName(name string) {
 func (t *Example) Name() string {
 	return t._name
 }
-
-var provider IServiceProvider
 
 func ExampleTypeOf() {
 	// using pointer type as generic parameter
@@ -160,28 +157,4 @@ func ExamplePropertyFactory() {
 	}, func(t string) {
 		p = t
 	})
-}
-func ExampleGetService() {
-	// 'provider' is instance of IServiceProvider
-	exp, ok := ginject.GetService[IExample](provider)
-	if ok {
-		fmt.Println(exp.Name())
-	}
-}
-
-func ExampleGetRequiredService() {
-	// 'provider' is instance of IServiceProvider
-	//
-	// If there is no registered service of IExample type in the
-	// container, throw an exception
-	exp := ginject.GetRequiredService[IExample](provider)
-	fmt.Println(exp.Name())
-}
-
-func ExampleGetServices() {
-	// 'provider' is instance of IServiceProvider
-	exps := ginject.GetServices[IExample](provider)
-	for _, exp := range exps {
-		fmt.Println(exp.Name())
-	}
 }

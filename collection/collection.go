@@ -33,5 +33,5 @@ type ICollection[T any] interface {
 	Contains(value T, comparer IEqualityComparer[T]) bool
 	// CopyTo copy the collection to the target slice, consistent with the
 	// built-in 'copy' function.
-	CopyTo(array []T, index int)
+	CopyTo(array *[]T, index, count int)
 }

@@ -17,24 +17,22 @@ package generic
 
 import (
 	"sync"
-	"unsafe"
 )
 
 // ConcurrentDictionary is the definition of a thread safe dictionary.
 //
 // Follow the rules of sync.Map to use it.
-type ConcurrentDictionary[TKey any, TValue any] sync.Map
+type ConcurrentDictionary[TKey any, TValue any] struct {
+	_values sync.Map
+}
 
 func (t *ConcurrentDictionary[TKey, TValue]) Ctor() {}
 
 // TryAdd try adding a key value pair, failed to add when the key is
 // already included in the dictionary.
 func (t *ConcurrentDictionary[TKey, TValue]) TryAdd(key TKey, value TValue) bool {
-	_, ok := (*(*sync.Map)(unsafe.Pointer(t))).Load(key)
-	if !ok {
-		(*(*sync.Map)(unsafe.Pointer(t))).Store(key, value)
-	}
-	return ok
+	_, loaded := t._values.LoadOrStore(key, value)
+	return !loaded
 }
 
 // TryGet try go getting the value corresponding to the specified key,
@@ -43,7 +41,7 @@ func (t *ConcurrentDictionary[TKey, TValue]) TryGet(key TKey) (TValue, bool) {
 	var result TValue
 	var obj any
 	var success, ok bool
-	obj, success = (*(*sync.Map)(unsafe.Pointer(t))).Load(key)
+	obj, success = t._values.Load(key)
 	if success {
 		result, ok = obj.(TValue)
 	}
@@ -56,10 +54,9 @@ func (t *ConcurrentDictionary[TKey, TValue]) TryRemove(key TKey) (TValue, bool) 
 	var result TValue
 	var obj any
 	var ok bool
-	obj, ok = (*(*sync.Map)(unsafe.Pointer(t))).Load(key)
+	obj, ok = t._values.LoadAndDelete(key)
 	if ok {
 		result = obj.(TValue)
-		(*(*sync.Map)(unsafe.Pointer(t))).Delete(key)
 	}
 	return result, ok
 }
@@ -68,20 +65,20 @@ func (t *ConcurrentDictionary[TKey, TValue]) TryRemove(key TKey) (TValue, bool) 
 // value when the specified key exists in the dictionary; When the specified key
 // does not exist in the dictionary, add a key value pair and return the value.
 func (t *ConcurrentDictionary[TKey, TValue]) GetOrAdd(key TKey, value TValue) (TValue, bool) {
-	v, _ := (*(*sync.Map)(unsafe.Pointer(t))).LoadOrStore(key, value)
+	v, _ := t._values.LoadOrStore(key, value)
 	result, ok := v.(TValue)
 	return result, ok
 }
 
 // ContainsKey test whether the specified key exist in the dictionary.
 func (t *ConcurrentDictionary[TKey, TValue]) ContainsKey(key TKey) bool {
-	_, ok := (*(*sync.Map)(unsafe.Pointer(t))).Load(key)
+	_, ok := t._values.Load(key)
 	return ok
 }
 
 // ForEach traverse the dictionary using the specified delegation.
 func (t *ConcurrentDictionary[TKey, TValue]) ForEach(action func(TKey, TValue)) {
-	(*(*sync.Map)(unsafe.Pointer(t))).Range(func(key, value any) bool {
+	t._values.Range(func(key, value any) bool {
 		k := key.(TKey)
 		v := value.(TValue)
 		action(k, v)

@@ -5,7 +5,9 @@
 // Package bint provides the implementation of binary tree.
 //
 // An object-oriented implementation of a binary tree, designed solely
-// for learning, communication, and experimentation purposes.
+// for learning, communication, and experimentation purposes. The package is
+// experimental and is not part of the production-ready core surface; several
+// tree-level helpers still have incomplete behavior.
 //
 // # Guide
 //

@@ -18,9 +18,9 @@ type KeyValuePair[TKey collection.IComparer[TKey], TValue any] struct {
 	_value TValue
 }
 
-func (t KeyValuePair[TKey, TValue]) Ctor() {}
+func (t *KeyValuePair[TKey, TValue]) Ctor() {}
 
-func (t KeyValuePair[TKey, TValue]) Ctor_(key TKey, val TValue) {
+func (t *KeyValuePair[TKey, TValue]) Ctor_(key TKey, val TValue) {
 	t._key = key
 	t._value = val
 }

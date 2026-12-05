@@ -18,6 +18,7 @@ import (
 	"github.com/go-netcore/core"
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -72,18 +73,26 @@ type Thread interface {
 
 const _log = "[THREAD #%v]: %v"
 
+type dispatch struct {
+	task       func(...any)
+	states     []any
+	catcher    func(error)
+	done       chan bool
+	onComplete func(bool)
+}
+
 type thread struct {
-	_id   string
-	_task func(...any)
-	_work chan struct {
-		states  []any
-		catcher func(err error)
-	}
-	_event     *event
-	_abort     chan struct{}
-	_dispose   func(*thread)
-	_state     atomic.Int32
-	_timestamp time.Time
+	_id             string
+	_task           func(...any)
+	_work           chan *dispatch
+	_event          *event
+	_abort          chan struct{}
+	_abortRequested atomic.Bool
+	_dispose        func(*thread)
+	_state          atomic.Int32
+	_timestamp      time.Time
+	_startLocker    sync.Mutex
+	_launched       bool
 }
 
 func (t *thread) Ctor() {}
@@ -97,50 +106,163 @@ func (t *thread) Start(catcher func(error)) {
 }
 
 func (t *thread) StartParameterized(catcher func(error), states ...any) {
-	t._work <- struct {
-		states  []any
-		catcher func(err error)
-	}{states, catcher}
-	if t._state.Swap(Running) == Idle {
-		return
-	}
-
-	go func(p *thread) {
-		for {
-			select {
-			case r := <-p._work:
-				p.Working(p, r.states, r.catcher)
-				p._state.Store(Stopped)
-				p._event.Set()
-			case <-p._abort:
-				p._state.Store(Aborted)
-				p._event.Reset()
-				return
-			}
-			if p._dispose != nil {
-				p._dispose(p)
-			} else {
-				return
-			}
-		}
-	}(t)
+	t.startParameterized(catcher, states...)
 }
 
-func (t *thread) Working(p *thread, states []any, catcher func(error)) {
+func (t *thread) startParameterized(catcher func(error), states ...any) <-chan bool {
+	done, _ := t.startWork(t._task, catcher, states...)
+	return done
+}
+
+// startWork dispatches one work item to this executor. Each dispatch owns its
+// completion channel so a reused executor can never overwrite the completion
+// signal of another dispatch.
+func (t *thread) startWork(task func(...any), catcher func(error), states ...any) (<-chan bool, bool) {
+	done := make(chan bool, 1)
+	if !t.startDispatch(&dispatch{task: task, states: states, catcher: catcher, done: done}) {
+		done <- false
+		return done, false
+	}
+	return done, true
+}
+
+// startWorkWithCompletion dispatches work without allocating a per-dispatch
+// completion channel. The worker invokes onComplete after the delegate exits and
+// before the executor returns to the pool. Completion callbacks must be
+// non-blocking because they run on the worker goroutine.
+func (t *thread) startWorkWithCompletion(task func(...any), catcher func(error), onComplete func(bool), states ...any) bool {
+	return t.startDispatch(&dispatch{
+		task:       task,
+		states:     states,
+		catcher:    catcher,
+		onComplete: onComplete,
+	})
+}
+
+func (t *thread) startDispatch(d *dispatch) bool {
+	if d == nil || d.task == nil {
+		return false
+	}
+
+	t._startLocker.Lock()
+	state := t._state.Load()
+	if state != Created && state != Idle {
+		t._startLocker.Unlock()
+		return false
+	}
+	if t._abortRequested.Load() {
+		t._state.Store(Aborted)
+		t._event.fail()
+		t._startLocker.Unlock()
+		return false
+	}
+	t._state.Store(Running)
+	if state == Created && !t._launched {
+		t._launched = true
+		go t.run()
+	}
+	t._startLocker.Unlock()
+
+	t._work <- d
+	return true
+}
+
+func (t *thread) run() {
+	for {
+		select {
+		case d := <-t._work:
+			completed := t.Working(d)
+			aborted := t._abortRequested.Load()
+			success := completed && !aborted
+			if completed && !aborted {
+				t._state.Store(Stopped)
+				t._event.Set()
+			} else {
+				t._state.Store(Aborted)
+				t._event.fail()
+			}
+			signalDispatchDone(d.done, success)
+			invokeDispatchCompletion(t.Id(), d.onComplete, success)
+			if aborted {
+				return
+			}
+		case <-t._abort:
+			t._state.Store(Aborted)
+			t._event.fail()
+			return
+		}
+		if t._dispose != nil {
+			t._dispose(t)
+		} else {
+			return
+		}
+	}
+}
+
+func signalDispatchDone(done chan bool, completed bool) {
+	if done != nil {
+		select {
+		case done <- completed:
+		default:
+		}
+	}
+}
+
+func invokeDispatchCompletion(id string, completion func(bool), completed bool) {
+	if completion == nil {
+		return
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logf(id, fmt.Errorf("panic while completing dispatch: %v", recovered))
+		}
+	}()
+	completion(completed)
+}
+
+func (t *thread) Working(d *dispatch) (completed bool) {
 	defer func(o Thread, c func(error)) {
 		if err := recover(); err != nil { /* 判断是否捕捉到异常 */
-			o.Abort()     /* 线程终止*/
-			if c != nil { /* 判断任务实例中是否配置了异常捕捉委托 */
-				c(fmt.Errorf(_log, o.Id(), err)) /* 使用异常捕捉委托处理异常信息 */
-			} else {
-				logf(o.Id(), err)
-			}
+			invokeCatcher(o.Id(), c, fmt.Errorf(_log, o.Id(), err))
+			completed = false
 		}
-	}(p, catcher)
-	p._task(states...)
+	}(t, d.catcher)
+	d.task(d.states...)
+	return true
+}
+
+// invokeCatcher invokes a user supplied error handler without allowing a second
+// panic in that handler to escape the worker goroutine.
+func invokeCatcher(id string, catcher func(error), err error) {
+	if catcher == nil {
+		logf(id, err)
+		return
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logf(id, fmt.Errorf("panic while handling task error: %v", recovered))
+		}
+	}()
+	catcher(err)
 }
 
 func (t *thread) Abort() {
+	t._startLocker.Lock()
+	t._abortRequested.Store(true)
+	state := t._state.Load()
+	t._startLocker.Unlock()
+	if state == Running || state == WaitSleepJoin {
+		return
+	}
+	if state == Created || state == Idle {
+		t.requestStop()
+	}
+}
+
+// requestStop wakes an idle pooled executor so its goroutine can exit. It does
+// not interrupt a delegate that is currently running.
+func (t *thread) requestStop() {
+	t._abortRequested.Store(true)
 	select {
 	case t._abort <- struct{}{}:
 	default:
@@ -148,9 +270,15 @@ func (t *thread) Abort() {
 }
 
 func (t *thread) Join(timeout int) {
-	t._state.Store(WaitSleepJoin)
-	t._event.WaitOne(timeout)
-	t._state.Store(Stopped)
+	state := t._state.Load()
+	if state == Running || state == Created {
+		t._state.CompareAndSwap(state, WaitSleepJoin)
+	}
+	if <-t._event.WaitOne(timeout) {
+		t._state.CompareAndSwap(WaitSleepJoin, Stopped)
+	} else {
+		t._state.CompareAndSwap(WaitSleepJoin, Running)
+	}
 }
 
 func (t *thread) ThreadState() int32 {
@@ -187,14 +315,11 @@ func NewThread(task ThreadStart) Thread {
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: func(...any) { task() },
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  func(...any) { task() },
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -210,14 +335,11 @@ func NewThreadParameterized(task ParameterizedThreadStart) Thread {
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: task,
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  task,
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -233,14 +355,11 @@ func NewThreadParameterizedA1[T any](task core.A1[T]) Thread {
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: func(a ...any) { task(a[0].(T)) },
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  func(a ...any) { task(a[0].(T)) },
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -256,14 +375,11 @@ func NewThreadParameterizedA2[T1, T2 any](task core.A2[T1, T2]) Thread {
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: func(a ...any) { task(a[0].(T1), a[1].(T2)) },
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  func(a ...any) { task(a[0].(T1), a[1].(T2)) },
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -279,14 +395,11 @@ func NewThreadParameterizedA3[T1, T2, T3 any](task core.A3[T1, T2, T3]) Thread {
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3)) },
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3)) },
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -302,14 +415,11 @@ func NewThreadParameterizedA4[T1, T2, T3, T4 any](task core.A4[T1, T2, T3, T4]) 
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4)) },
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4)) },
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -325,14 +435,11 @@ func NewThreadParameterizedA5[T1, T2, T3, T4, T5 any](task core.A5[T1, T2, T3, T
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5)) },
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5)) },
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -348,14 +455,11 @@ func NewThreadParameterizedA6[T1, T2, T3, T4, T5, T6 any](task core.A6[T1, T2, T
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6)) },
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6)) },
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -371,14 +475,11 @@ func NewThreadParameterizedA7[T1, T2, T3, T4, T5, T6, T7 any](task core.A7[T1, T
 		panic("delegate task can't be nil")
 	}
 	t := &thread{
-		_id:   guid.NewGuid().ToMicrosoftString(),
-		_task: func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7)) },
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_id:    guid.NewGuid().ToMicrosoftString(),
+		_task:  func(a ...any) { task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7)) },
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -398,12 +499,9 @@ func NewThreadParameterizedA8[T1, T2, T3, T4, T5, T6, T7, T8 any](task core.A8[T
 		_task: func(a ...any) {
 			task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
 		},
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t
@@ -423,12 +521,9 @@ func NewThreadParameterizedA9[T1, T2, T3, T4, T5, T6, T7, T8, T9 any](task core.
 		_task: func(a ...any) {
 			task(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8), a[8].(T9))
 		},
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event: &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort: make(chan struct{}),
+		_work:  make(chan *dispatch, 1),
+		_event: &event{_mode: Manual},
+		_abort: make(chan struct{}, 1),
 	}
 	t._state.Store(Created)
 	return t

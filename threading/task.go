@@ -17,13 +17,87 @@ package threading
 //***************************************************************************
 
 import (
-	"github.com/go-netcore/core"
+	"errors"
+	"fmt"
+	"sync"
 	"sync/atomic"
+
+	"github.com/go-netcore/core"
 )
 
 import (
 	"github.com/go-netcore/core/guid"
 )
+
+// TaskState describes the lifecycle state of a Task or TaskAny.
+type TaskState int32
+
+const (
+	// TaskCreated means the task has been created but not started.
+	TaskCreated TaskState = iota
+	// TaskRunning means the task delegate has been dispatched.
+	TaskRunning
+	// TaskSucceeded means the task delegate exited without error.
+	TaskSucceeded
+	// TaskCanceled means cancellation was requested and the delegate exited
+	// without a business error.
+	TaskCanceled
+	// TaskFaulted means the delegate returned an error or panicked.
+	TaskFaulted
+)
+
+func (s TaskState) String() string {
+	switch s {
+	case TaskCreated:
+		return "created"
+	case TaskRunning:
+		return "running"
+	case TaskSucceeded:
+		return "succeeded"
+	case TaskCanceled:
+		return "canceled"
+	case TaskFaulted:
+		return "faulted"
+	default:
+		return "unknown"
+	}
+}
+
+// TaskStateProvider is implemented by tasks that expose their lifecycle state.
+// It is optional so custom Task implementations remain source compatible.
+type TaskStateProvider interface {
+	TaskState() TaskState
+}
+
+// TaskStateOf returns the lifecycle state of a Task, TaskAny, or compatible
+// custom task. Tasks that do not expose TaskState are mapped through the legacy
+// IsCompleted/IsCanceled methods.
+func TaskStateOf(value any) TaskState {
+	if value == nil {
+		return TaskCreated
+	}
+	if provider, ok := value.(TaskStateProvider); ok {
+		return provider.TaskState()
+	}
+	if result, ok := value.(IAsyncResult); ok {
+		if canceled, ok := value.(interface{ IsCanceled() bool }); ok && canceled.IsCanceled() {
+			return TaskCanceled
+		}
+		if result.IsCompleted() {
+			return TaskSucceeded
+		}
+		return TaskRunning
+	}
+	return TaskCreated
+}
+
+// TaskErrorOf returns the terminal error retained by a Task or TaskAny.
+func TaskErrorOf(value any) error {
+	if failed, ok := value.(interface{ Error() error }); ok {
+		return failed.Error()
+	}
+	return nil
+}
 
 // Task is asynchronous task interface.
 type Task interface {
@@ -51,44 +125,154 @@ type Task interface {
 	// Catch exception in task runtime, 'catcher' is exception handling delegation.
 	// during panic, asynchronous processing using 'catcher' delegate.
 	Catch(catcher func(error)) Task
+	// Finally 注册在任务完成、失败或取消后都执行的收尾委托。
+	//
+	// 返回任务会等待收尾委托完成后，继承原任务的成功、取消状态和错误；
+	// 收尾委托自身发生 panic 时，在无原任务错误的情况下转为任务错误。
+	Finally(continued func(states ...any), states ...any) Task
 	lifetime() *CancellationToken
 }
 
+// TaskWithError is implemented by tasks that retain the error that ended their
+// execution. Callers can use it without changing the base Task contract.
+type TaskWithError interface {
+	Task
+	Error() error
+}
+
+var errTaskCanceled = errors.New("task was canceled")
+
 type context struct {
-	catch func(error)
+	_catchMu sync.RWMutex
+	catch    func(error)
+}
+
+func (c *context) setCatch(catcher func(error)) {
+	c._catchMu.Lock()
+	c.catch = catcher
+	c._catchMu.Unlock()
+}
+
+func (c *context) getCatch() func(error) {
+	c._catchMu.RLock()
+	defer c._catchMu.RUnlock()
+	return c.catch
+}
+
+func (c *context) clone() context {
+	return context{catch: c.getCatch()}
+}
+
+type completionHooks struct {
+	_mu     sync.Mutex
+	_hooks  []func()
+	_closed bool
+}
+
+func (c *completionHooks) add(hook func()) {
+	if hook == nil {
+		return
+	}
+	c._mu.Lock()
+	if c._closed {
+		c._mu.Unlock()
+		invokeCompletionHook(hook)
+		return
+	}
+	c._hooks = append(c._hooks, hook)
+	c._mu.Unlock()
+}
+
+func (c *completionHooks) close() {
+	c._mu.Lock()
+	c._closed = true
+	c._hooks = nil
+	c._mu.Unlock()
+}
+
+func (c *completionHooks) notify() {
+	c._mu.Lock()
+	c._closed = true
+	hooks := c._hooks
+	c._hooks = nil
+	c._mu.Unlock()
+	for _, hook := range hooks {
+		invokeCompletionHook(hook)
+	}
+}
+
+func invokeCompletionHook(hook func()) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logf("completion", fmt.Errorf("panic in completion hook: %v", recovered))
+		}
+	}()
+	hook()
+}
+
+type completionHookProvider interface {
+	addCompletionHook(func())
+}
+
+func addTaskCompletionHook(task Task, hook func()) {
+	if provider, ok := task.(completionHookProvider); ok {
+		provider.addCompletionHook(hook)
+		return
+	}
+	go func() {
+		task.Wait()
+		invokeCompletionHook(hook)
+	}()
+}
+
+func addTaskAnyCompletionHook[TResult any](task TaskAny[TResult], hook func()) {
+	if provider, ok := task.(completionHookProvider); ok {
+		provider.addCompletionHook(hook)
+		return
+	}
+	go func() {
+		task.Wait()
+		invokeCompletionHook(hook)
+	}()
 }
 
 type task struct {
-	_id        uint64
-	_thread    *thread
-	_context   *context
-	_handle    *event
-	_started   atomic.Bool
-	_continued chan bool
-	_completed atomic.Bool
-	_canceled  atomic.Bool
-	_token     *CancellationToken
+	_id         uint64
+	_thread     *thread
+	_context    *context
+	_handle     *event
+	_started    atomic.Bool
+	_completed  atomic.Bool
+	_canceled   atomic.Bool
+	_state      atomic.Int32
+	_token      *CancellationToken
+	_errMu      sync.Mutex
+	_err        error
+	_finishOnce sync.Once
+	_completion completionHooks
 }
 
 func (T *task) Ctor(thread *thread, ctx *context) {
 	T._id = guid.NewSnowFlake(1, 1).ToUint64()
-	T._handle = &event{_mode: Manual, _signal: make(chan bool, 1)}
+	T._handle = &event{_mode: Manual}
 	T._thread = thread
 	T._context = ctx
-	T._continued = make(chan bool, 1)
 	T._started.Store(false)
 	T._completed.Store(false)
 	T._canceled.Store(false)
+	T._state.Store(int32(TaskCreated))
+	T.setError(nil)
 }
 
 func (T *task) Ctor_() {
 	T._context = &context{}
-	T._handle = &event{_mode: Manual, _signal: make(chan bool, 1)}
+	T._handle = &event{_mode: Manual}
 	T._handle.Set()
-	T._continued = make(chan bool, 1)
-	T._continued <- true
 	T._completed.Store(true)
 	T._canceled.Store(false)
+	T._state.Store(int32(TaskSucceeded))
+	T.setError(nil)
+	T._completion.close()
 }
 
 func (T *task) Id() uint64 {
@@ -107,6 +291,25 @@ func (T *task) IsCanceled() bool {
 	return T._canceled.Load()
 }
 
+// TaskState returns the current lifecycle state of the task.
+func (T *task) TaskState() TaskState {
+	return TaskState(T._state.Load())
+}
+
+// Error returns the error that ended the task, or nil when the task completed
+// successfully.
+func (T *task) Error() error {
+	T._errMu.Lock()
+	defer T._errMu.Unlock()
+	return T._err
+}
+
+func (T *task) setError(err error) {
+	T._errMu.Lock()
+	T._err = err
+	T._errMu.Unlock()
+}
+
 func (T *task) Start(cancellationToken *CancellationToken, states ...any) {
 	if T._started.Swap(true) {
 		return
@@ -117,67 +320,218 @@ func (T *task) Start(cancellationToken *CancellationToken, states ...any) {
 func (T *task) ContinueWith(continued func(...any), states ...any) Task {
 	t := &task{}
 	t.Ctor(global.get(func(states ...any) { continued(states...) }), &context{})
-	go func(nt *task, ot *task, s []any, token *CancellationToken) {
-		select {
-		case c := <-ot._continued:
-			if c {
-				nt.Start(token, s...) /* 前一个任务完成后，运行延续的任务 */
-			} else {
-				nt.cancel()
-			}
-		case <-token._event._signal:
-			nt.cancel()
+	source := CreateLinkedTokenSource(T._token)
+	t._token = source.Token()
+	addTaskCompletionHook(T, func() {
+		defer source.Dispose()
+		if T.IsCanceled() {
+			t.cancelInline()
+			return
 		}
-	}(t, T, states, CreateLinkedTokenSource(T._token)._token)
+		t.Start(nil, states...) /* 前一个任务完成后，运行延续的任务 */
+	})
 	return t
+}
+
+// Finally 注册在任务完成、失败或取消后都执行的收尾委托。
+func (T *task) Finally(continued func(states ...any), states ...any) Task {
+	return newFinallyTask(T, continued, states...)
+}
+
+// newFinallyTask 创建一个收尾任务。
+//
+// 源任务终态时通过完成钩子直接调度收尾任务，不再为每个 Finally 创建等待
+// goroutine；收尾委托仍在全局伪线程池中执行。
+func newFinallyTask(source Task, continued func(states ...any), states ...any) Task {
+	if source == nil {
+		panic("finally source task cannot be nil")
+	}
+	if continued == nil {
+		panic("finally delegate cannot be nil")
+	}
+	t := &task{}
+	t.Ctor(nil, &context{})
+	t._started.Store(true)
+	t._state.Store(int32(TaskRunning))
+	sourceToken := &CancellationTokenSource{}
+	sourceToken.Ctor()
+	t._token = sourceToken.Token()
+	addTaskCompletionHook(source, func() {
+		t.runFinally(source, continued, states...)
+	})
+	return t
+}
+
+func (T *task) runFinally(source Task, continued func(states ...any), states ...any) {
+	callback := NewTask(func(...any) {
+		continued(states...)
+	})
+	callback.Catch(func(err error) {
+		invokeCatcher(fmt.Sprintf("%d", T.Id()), T._context.getCatch(), err)
+	})
+	callback.Start(nil)
+	addTaskCompletionHook(callback, func() {
+		T.finishFinally(source, TaskErrorOf(callback))
+	})
+}
+
+func (T *task) finishFinally(source Task, callbackErr error) {
+	if source.IsCanceled() {
+		sourceErr := taskError(source)
+		if sourceErr != nil {
+			T.failInline(sourceErr)
+			return
+		}
+		if callbackErr != nil {
+			T.failInline(callbackErr)
+			return
+		}
+		T.cancelInline()
+		return
+	}
+	if callbackErr != nil {
+		T.failInline(callbackErr)
+		return
+	}
+	T.completeInline()
+}
+
+func taskError(task Task) error {
+	return TaskErrorOf(task)
+}
+
+func completedTaskError(task Task) error {
+	err := taskError(task)
+	if err != nil {
+		return err
+	}
+	if task.IsCanceled() {
+		return errTaskCanceled
+	}
+	return nil
+}
+
+func (T *task) completeInline() {
+	T._finishOnce.Do(func() {
+		T._state.Store(int32(TaskSucceeded))
+		T._completed.Store(true)
+		T._handle.Set()
+		T._completion.notify()
+	})
+}
+
+func (T *task) failInline(err error) {
+	if err == nil {
+		err = errors.New("task failed")
+	}
+	T._finishOnce.Do(func() {
+		T._state.Store(int32(TaskFaulted))
+		T.setError(err)
+		T._canceled.Store(true)
+		T._handle.fail()
+		T._completion.notify()
+	})
+}
+
+func (T *task) cancelInline() {
+	T._finishOnce.Do(func() {
+		T._state.Store(int32(TaskCanceled))
+		T._canceled.Store(true)
+		T._handle.fail()
+		T._completion.notify()
+	})
 }
 
 func (T *task) Wait() Task {
 	if T._completed.Load() || T._canceled.Load() {
 		return T
 	}
-	T._handle.WaitOne(-1)
+	<-T._handle.WaitOne(-1)
 	return T
 }
 
 func (T *task) Catch(catch func(error)) Task {
-	T._context.catch = catch
+	T._context.setCatch(catch)
 	return T
+}
+
+func (T *task) addCompletionHook(hook func()) {
+	T._completion.add(hook)
 }
 
 func (T *task) lifetime() *CancellationToken {
 	return T._token
 }
 func (T *task) cancel() {
-	T._canceled.Store(true) /* 前一个任务执行失败，更新任务取消标识 */
-	T._continued <- false   /* 前一个任务执行失败，更新任务连续标识 */
-	T._handle.Reset()       /* 复位任务等待信号 */
-	T._thread.Abort()       /* 线程取消 */
+	T.cancelInline()
 }
 
 func run(t *task, ct *CancellationToken, states ...any) {
-	if ct == nil {
-		source := &CancellationTokenSource{}
-		source.Ctor()
-		t._token = source.Token()
-	} else {
-		t._token = ct
-	}
-	go func(p *task, s []any, cancel *CancellationToken) {
-		p._thread.StartParameterized(p._context.catch, s...)
-		select {
-		case ok := <-p._thread._event._signal:
-			if ok {
-				p._completed.Store(true)
-				p._continued <- true
-				p._handle.Set()
-			} else {
-				p.cancel()
-			}
-		case <-cancel._event._signal:
-			p.cancel()
+	t._state.Store(int32(TaskRunning))
+	if t._token == nil {
+		if ct == nil {
+			source := &CancellationTokenSource{}
+			source.Ctor()
+			t._token = source.Token()
+		} else {
+			t._token = ct
 		}
-	}(t, states, t._token)
+	}
+	cancel := t._token
+	if cancel.IsCancel() {
+		t.cancelInline()
+		return
+	}
+	if t._thread == nil {
+		t.failInline(errors.New("task executor is nil"))
+		return
+	}
+	if !t._thread.startWorkWithCompletion(t.dispatchWork(), t.capturePanic, func(completed bool) {
+		t.completeDispatch(cancel, completed)
+	}, states...) {
+		t.failInline(errors.New("task failed to execute"))
+	}
+}
+
+func (T *task) completeDispatch(cancel *CancellationToken, completed bool) {
+	if cancel.IsCancel() {
+		if err := T.Error(); err != nil {
+			T.failInline(err)
+		} else {
+			T.cancelInline()
+		}
+		return
+	}
+	if completed {
+		T.completeInline()
+		return
+	}
+	if err := T.Error(); err != nil {
+		T.failInline(err)
+	} else {
+		T.failInline(errors.New("task failed to execute"))
+	}
+}
+
+func (T *task) dispatchWork() func(...any) {
+	action := T._thread._task
+	return func(states ...any) {
+		if T._token != nil && T._token.IsCancel() {
+			return
+		}
+		action(states...)
+	}
+}
+
+func (T *task) capturePanic(err error) {
+	if T.Error() == nil {
+		T.setError(err)
+	}
+	if catcher := T._context.getCatch(); catcher != nil {
+		catcher(err)
+	} else {
+		logf(fmt.Sprintf("%d", T.Id()), err)
+	}
 }
 
 // RunTask create and immediately run asynchronous task instance
@@ -187,6 +541,15 @@ func run(t *task, ct *CancellationToken, states ...any) {
 func RunTask(action func(states ...any), cancellationToken *CancellationToken, states ...any) Task {
 	t := &task{}
 	t.Ctor(global.get(action), &context{})
+	t.Start(cancellationToken, states...)
+	return t
+}
+
+// RunTaskWithError creates and immediately runs a task that stores the error
+// returned by action. The returned task is canceled on failure and implements
+// TaskWithError.
+func RunTaskWithError(action func(states ...any) error, cancellationToken *CancellationToken, states ...any) Task {
+	t := NewTaskWithError(action)
 	t.Start(cancellationToken, states...)
 	return t
 }
@@ -303,6 +666,19 @@ func NewTask(action func(states ...any)) Task {
 	return t
 }
 
+// NewTaskWithError creates a task that records an error and transitions to
+// canceled without writing an internal panic to stderr.
+func NewTaskWithError(action func(states ...any) error) Task {
+	t := &task{}
+	t.Ctor(global.get(func(states ...any) {
+		if err := action(states...); err != nil {
+			t.setError(err)
+			panic(err)
+		}
+	}), &context{catch: func(error) {}})
+	return t
+}
+
 // NewTaskA1 create an asynchronous task instance with 1 parameter and no
 // return value delegation that can wait, and start running after calling
 // the Start method.
@@ -393,11 +769,11 @@ func NewTaskA9[T1, T2, T3, T4, T5, T6, T7, T8, T9 any](action func(T1, T2, T3, T
 // successful/fail of the first completed asynchronous task.
 func WaitAnyTask(tasks ...Task) bool {
 	ws := make([]WaitHandle, len(tasks))
-	for _, t := range tasks {
+	for i, t := range tasks {
 		if t == nil {
 			panic("element cannot be nil!")
 		}
-		ws = append(ws, t.AsyncWaitHandle())
+		ws[i] = t.AsyncWaitHandle()
 	}
 	return WaitAny(ws, -1)
 }
@@ -406,27 +782,38 @@ func WaitAnyTask(tasks ...Task) bool {
 // task set are completed or cancelled.
 func WaitAllTask(tasks ...Task) {
 	ws := make([]WaitHandle, len(tasks))
-	for _, t := range tasks { /* 遍历等待句柄集合 */
+	for i, t := range tasks { /* 遍历等待句柄集合 */
 		if t == nil {
 			panic("element cannot be nil!") /* 当等待句柄集合中有元素为空时，抛出异常 */
 		}
-		ws = append(ws, t.AsyncWaitHandle())
+		ws[i] = t.AsyncWaitHandle()
 	}
 	WaitAll(ws, -1)
 }
 
 // WhenAnyTask is WaitAnyTask asynchronous version.
 func WhenAnyTask(tasks ...Task) TaskAny[Task] {
-	return RunTaskAny(func(...any) Task {
-		ct := make(chan int, len(tasks))
-		for index, t := range tasks {
-			go func(i int, m Task, c chan int) {
-				m.Wait()
-				c <- i
-			}(index, t, ct)
+	for _, task := range tasks {
+		if task == nil {
+			panic("element cannot be nil!")
 		}
-		return tasks[<-ct]
-	}, nil)
+	}
+
+	result := &taskAny[Task]{}
+	result.Ctor(nil, &contextResult[Task]{})
+	result._started.Store(true)
+	result._state.Store(int32(TaskRunning))
+
+	var once sync.Once
+	for _, task := range tasks {
+		candidate := task
+		addTaskCompletionHook(candidate, func() {
+			once.Do(func() {
+				result.completeInline(candidate)
+			})
+		})
+	}
+	return result
 }
 
 // WhenAllTask is WaitAllTask asynchronous version.
@@ -443,6 +830,120 @@ func CompletedTask() Task {
 	t := &task{}
 	t.Ctor_()
 	return t
+}
+
+// ContinueWithTask 在 source 成功、失败或取消后执行 continuation，并等待其返回的任务完成。
+//
+// continuation 委托进入全局伪线程池执行；source 与 continuation 返回任务的终态均通过
+// 完成钩子衔接，不再为每个延续链创建等待 goroutine。
+func ContinueWithTask(source Task, continuation func(error) Task) Task {
+	if source == nil {
+		panic("continue source task cannot be nil")
+	}
+	if continuation == nil {
+		panic("continue delegate cannot be nil")
+	}
+	result := &task{}
+	result.Ctor(nil, &context{})
+	result._started.Store(true)
+	result._state.Store(int32(TaskRunning))
+	addTaskCompletionHook(source, func() {
+		var next Task
+		var invocationErr error
+		invoke := RunTaskWithError(func(...any) error {
+			next, invocationErr = invokeTaskContinuation(continuation, completedTaskError(source))
+			return invocationErr
+		}, nil)
+		addTaskCompletionHook(invoke, func() {
+			if err := taskError(invoke); err != nil {
+				result.failInline(err)
+				return
+			}
+			addTaskCompletionHook(next, func() {
+				if next.IsCanceled() {
+					if TaskStateOf(next) == TaskFaulted {
+						result.failInline(completedTaskError(next))
+					} else {
+						result.cancelInline()
+					}
+					return
+				}
+				result.completeInline()
+			})
+		})
+	})
+	return result
+}
+
+// ContinueWithTaskResult 在 source 结束后执行 continuation，并采用其返回结果任务的状态和值。
+//
+// continuation 委托进入全局伪线程池执行；source 与 continuation 返回结果任务的终态均通过
+// 完成钩子衔接，不再为每个延续链创建等待 goroutine。
+func ContinueWithTaskResult[TResult any](source Task, continuation func(error) TaskAny[TResult]) TaskAny[TResult] {
+	if source == nil {
+		panic("continue source task cannot be nil")
+	}
+	if continuation == nil {
+		panic("continue delegate cannot be nil")
+	}
+	result := &taskAny[TResult]{}
+	result.Ctor(nil, &contextResult[TResult]{})
+	result._started.Store(true)
+	result._state.Store(int32(TaskRunning))
+	addTaskCompletionHook(source, func() {
+		var next TaskAny[TResult]
+		var invocationErr error
+		invoke := RunTaskWithError(func(...any) error {
+			next, invocationErr = invokeTaskResultContinuation(continuation, completedTaskError(source))
+			return invocationErr
+		}, nil)
+		addTaskCompletionHook(invoke, func() {
+			if err := taskError(invoke); err != nil {
+				result.failInline(err)
+				return
+			}
+			addTaskAnyCompletionHook(next, func() {
+				if next.IsCanceled() {
+					if TaskStateOf(next) == TaskFaulted {
+						result.failInline(completedTaskError(next))
+					} else {
+						result.cancelInline()
+					}
+					return
+				}
+				result.completeInline(next.Result())
+			})
+		})
+	})
+	return result
+}
+
+func invokeTaskContinuation(continuation func(error) Task, sourceErr error) (next Task, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			next = nil
+			err = fmt.Errorf("task continuation panicked: %v", recovered)
+		}
+	}()
+	next = continuation(sourceErr)
+	if next == nil {
+		return nil, errors.New("task continuation returned a nil task")
+	}
+	return next, nil
+}
+
+func invokeTaskResultContinuation[TResult any](continuation func(error) TaskAny[TResult], sourceErr error) (next TaskAny[TResult], err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			next = nil
+			err = fmt.Errorf("task result continuation panicked: %v", recovered)
+		}
+	}()
+	next = continuation(sourceErr)
+	if next == nil {
+		return nil, errors.New("task result continuation returned a nil task")
+	}
+	return next, nil
 }
 
 //----------------------------------------------task with result--------------------------------------------------------
@@ -496,48 +997,64 @@ type TaskAny[TResult any] interface {
 	// Catch exception in task runtime, 'catcher' is exception handling delegation.
 	// during panic, asynchronous processing using 'catcher' delegate.
 	Catch(catcher func(error)) Task
+	// Finally 注册在任务完成、失败或取消后都执行的收尾委托。
+	Finally(continued func(states ...any), states ...any) Task
 	lifetime() *CancellationToken
+}
+
+// TaskAnyWithError is implemented by result tasks that retain the error that
+// ended their execution. Callers can use it without changing the base
+// TaskAny contract.
+type TaskAnyWithError[TResult any] interface {
+	TaskAny[TResult]
+	Error() error
 }
 
 type contextResult[TResult any] struct {
 	context
-	defaultValue TResult
 }
 
 type taskAny[TResult any] struct {
-	_id        uint64
-	_thread    *thread
-	_context   *contextResult[TResult]
-	_wait      *event
-	_rch       chan TResult
-	_result    TResult
-	_started   atomic.Bool
-	_continued chan bool
-	_completed atomic.Bool
-	_canceled  atomic.Bool
-	_token     *CancellationToken
+	_id         uint64
+	_thread     *thread
+	_context    *contextResult[TResult]
+	_wait       *event
+	_rch        chan TResult
+	_result     TResult
+	_started    atomic.Bool
+	_completed  atomic.Bool
+	_canceled   atomic.Bool
+	_state      atomic.Int32
+	_token      *CancellationToken
+	_errMu      sync.Mutex
+	_err        error
+	_finishOnce sync.Once
+	_completion completionHooks
 }
 
 func (T *taskAny[TResult]) Ctor(thread *thread, ctx *contextResult[TResult]) {
 	T._id = guid.NewSnowFlake(1, 1).ToUint64()
-	T._wait = &event{_mode: Manual, _signal: make(chan bool, 1)}
+	T._wait = &event{_mode: Manual}
 	T._rch = make(chan TResult, 1)
-	T._continued = make(chan bool, 1)
 	T._context = ctx
 	T._thread = thread
 	T._completed.Store(false)
 	T._canceled.Store(false)
+	T._state.Store(int32(TaskCreated))
+	T.setError(nil)
 }
 func (T *taskAny[TResult]) Ctor4Complete() {
 	T._completed.Store(true)
-	T._wait = &event{_mode: Manual, _signal: make(chan bool, 1)}
+	T._wait = &event{_mode: Manual}
+	T._wait.Set()
 	T._rch = make(chan TResult, 1)
 	T._rch <- T._result
-	T._continued = make(chan bool, 1)
-	T._continued <- true
 	T._context = &contextResult[TResult]{}
 	T._completed.Store(true)
 	T._canceled.Store(false)
+	T._state.Store(int32(TaskSucceeded))
+	T.setError(nil)
+	T._completion.close()
 }
 func (T *taskAny[TResult]) Id() uint64 {
 	return T._id
@@ -555,15 +1072,63 @@ func (T *taskAny[TResult]) IsCompleted() bool {
 	return T._completed.Load()
 }
 
+// TaskState returns the current lifecycle state of the result task.
+func (T *taskAny[TResult]) TaskState() TaskState {
+	return TaskState(T._state.Load())
+}
+
+// Error returns the error that ended the task, or nil when the task completed
+// successfully.
+func (T *taskAny[TResult]) Error() error {
+	T._errMu.Lock()
+	defer T._errMu.Unlock()
+	return T._err
+}
+
+func (T *taskAny[TResult]) setError(err error) {
+	T._errMu.Lock()
+	T._err = err
+	T._errMu.Unlock()
+}
+
+func (T *taskAny[TResult]) completeInline(result TResult) {
+	T._finishOnce.Do(func() {
+		T._result = result
+		T._state.Store(int32(TaskSucceeded))
+		T._completed.Store(true)
+		T._wait.Set()
+		T._completion.notify()
+	})
+}
+
+func (T *taskAny[TResult]) failInline(err error) {
+	if err == nil {
+		err = errors.New("task was canceled or failed")
+	}
+	T._finishOnce.Do(func() {
+		T._state.Store(int32(TaskFaulted))
+		T.setError(err)
+		T._canceled.Store(true)
+		T._wait.fail()
+		T._completion.notify()
+	})
+}
+
+func (T *taskAny[TResult]) cancelInline() {
+	T._finishOnce.Do(func() {
+		T._state.Store(int32(TaskCanceled))
+		T._canceled.Store(true)
+		T._wait.fail()
+		T._completion.notify()
+	})
+}
+
 func (T *taskAny[TResult]) lifetime() *CancellationToken {
 	return T._token
 }
 
 func (T *taskAny[TResult]) cancel() {
-	T._canceled.Store(true) /* 前一个任务执行失败，更新任务取消标识 */
-	T._continued <- false
-	T._wait.Reset()
-	T._thread.Abort()
+	T.cancelInline()
 }
 
 func (T *taskAny[TResult]) Start(cancellationToken *CancellationToken, states ...any) {
@@ -580,19 +1145,22 @@ func (T *taskAny[TResult]) ContinueWith(continued func(...any), states ...any) T
 		continued(a...)
 		t._rch <- T._result
 	}), T._context)
-	go func(nt *taskAny[TResult], ot *taskAny[TResult], s []any, token *CancellationToken) {
-		select {
-		case c := <-ot._continued: /* 等待前一个任务完成标识 */
-			if c {
-				runAny(nt, token, s...) /* 前一个任务完成后，运行延续的任务 */
-			} else {
-				nt.cancel()
-			}
-		case <-token._event._signal:
-			nt.cancel()
+	source := CreateLinkedTokenSource(T._token)
+	t._token = source.Token()
+	addTaskAnyCompletionHook[TResult](T, func() {
+		defer source.Dispose()
+		if T.IsCanceled() {
+			t.cancelInline()
+			return
 		}
-	}(t, T, states, CreateLinkedTokenSource(t._token)._token)
+		t.Start(nil, states...) /* 前一个任务完成后，运行延续的任务 */
+	})
 	return t
+}
+
+// Finally 注册在任务完成、失败或取消后都执行的收尾委托。
+func (T *taskAny[TResult]) Finally(continued func(states ...any), states ...any) Task {
+	return newFinallyTask(T, continued, states...)
 }
 func (T *taskAny[TResult]) ContinueWithA2(continued func(TResult, ...any), states ...any) Task {
 	t := &taskAny[TResult]{}
@@ -600,19 +1168,16 @@ func (T *taskAny[TResult]) ContinueWithA2(continued func(TResult, ...any), state
 		continued(T._result, a...)
 		t._rch <- T._result
 	}), T._context)
-	go func(nt *taskAny[TResult], ot *taskAny[TResult], s []any, token *CancellationToken) {
-		select {
-		case c := <-ot._continued:
-			if c {
-				runAny(nt, token, s...)
-			} else {
-				nt.cancel()
-			}
-			break
-		case <-token._event._signal:
-			nt.cancel()
+	source := CreateLinkedTokenSource(T._token)
+	t._token = source.Token()
+	addTaskAnyCompletionHook[TResult](T, func() {
+		defer source.Dispose()
+		if T.IsCanceled() {
+			t.cancelInline()
+			return
 		}
-	}(t, T, states, CreateLinkedTokenSource(t._token)._token)
+		t.Start(nil, states...)
+	})
 	return t
 }
 
@@ -621,18 +1186,16 @@ func (T *taskAny[TResult]) ContinueWithF21(continued func(TResult, ...any) TResu
 	t.Ctor(global.get(func(a ...any) {
 		t._rch <- continued(T._result, a...)
 	}), T._context)
-	go func(nt *taskAny[TResult], ot *taskAny[TResult], s []any, token *CancellationToken) {
-		select {
-		case c := <-ot._continued:
-			if c {
-				runAny(nt, token, s...)
-			} else {
-				nt.cancel()
-			}
-		case <-token._event._signal:
-			nt.cancel()
+	source := CreateLinkedTokenSource(T._token)
+	t._token = source.Token()
+	addTaskAnyCompletionHook[TResult](T, func() {
+		defer source.Dispose()
+		if T.IsCanceled() {
+			t.cancelInline()
+			return
 		}
-	}(t, T, states, CreateLinkedTokenSource(t._token)._token)
+		t.Start(nil, states...)
+	})
 	return t
 }
 
@@ -640,19 +1203,17 @@ func (T *taskAny[TResult]) ContinueWithAny(continued func(TResult, ...any) any, 
 	t := &taskAny[any]{}
 	t.Ctor(global.get(func(a ...any) {
 		t._rch <- continued(T._result, a...)
-	}), &contextResult[any]{T._context.context, nil})
-	go func(nt *taskAny[any], ot *taskAny[TResult], s []any, token *CancellationToken) {
-		select {
-		case c := <-ot._continued:
-			if c {
-				runAny(nt, token, s...)
-			} else {
-				nt.cancel()
-			}
-		case <-token._event._signal:
-			nt.cancel()
+	}), &contextResult[any]{context: T._context.clone()})
+	source := CreateLinkedTokenSource(T._token)
+	t._token = source.Token()
+	addTaskAnyCompletionHook[TResult](T, func() {
+		defer source.Dispose()
+		if T.IsCanceled() {
+			t.cancelInline()
+			return
 		}
-	}(t, T, states, CreateLinkedTokenSource(t._token)._token)
+		t.Start(nil, states...)
+	})
 	return t
 }
 
@@ -667,42 +1228,85 @@ func (T *taskAny[TResult]) wait() *taskAny[TResult] {
 	if T._completed.Load() || T._canceled.Load() {
 		return T
 	}
-	T._wait.WaitOne(-1)
+	<-T._wait.WaitOne(-1)
 	return T
 }
 
 func (T *taskAny[TResult]) Catch(catch func(error)) Task {
-	T._context.catch = catch
-	var d TResult
-	T._context.defaultValue = d
+	T._context.setCatch(catch)
 	return T
 }
 
+func (T *taskAny[TResult]) addCompletionHook(hook func()) {
+	T._completion.add(hook)
+}
+
 func runAny[TResult any](t *taskAny[TResult], cancellationToken *CancellationToken, states ...any) {
-	if cancellationToken == nil {
-		source := &CancellationTokenSource{}
-		source.Ctor()
-		t._token = source.Token()
-	} else {
-		t._token = cancellationToken
-	}
-	go func(p *taskAny[TResult], s []any, cancel *CancellationToken) {
-		s = append(s, p)
-		p._thread.StartParameterized(t._context.catch, s...)
-		select {
-		case ok := <-p._thread._event._signal:
-			if ok {
-				p._result = <-p._rch
-				p._completed.Store(true)
-				p._continued <- true
-				p._wait.Set()
-			} else {
-				p.cancel()
-			}
-		case <-cancel._event._signal:
-			p.cancel()
+	t._state.Store(int32(TaskRunning))
+	if t._token == nil {
+		if cancellationToken == nil {
+			source := &CancellationTokenSource{}
+			source.Ctor()
+			t._token = source.Token()
+		} else {
+			t._token = cancellationToken
 		}
-	}(t, states, t._token)
+	}
+	cancel := t._token
+	if cancel.IsCancel() {
+		t.cancelInline()
+		return
+	}
+	if t._thread == nil {
+		t.failInline(errors.New("task executor is nil"))
+		return
+	}
+	states = append(states, t)
+	if !t._thread.startWorkWithCompletion(t.dispatchWork(), t.capturePanic, func(completed bool) {
+		t.completeDispatch(cancel, completed)
+	}, states...) {
+		t.failInline(errors.New("task failed to execute"))
+	}
+}
+
+func (T *taskAny[TResult]) completeDispatch(cancel *CancellationToken, completed bool) {
+	if completed {
+		result := <-T._rch
+		if cancel.IsCancel() {
+			T.cancelInline()
+		} else {
+			T.completeInline(result)
+		}
+		return
+	}
+	if err := T.Error(); err != nil {
+		T.failInline(err)
+	} else {
+		T.failInline(errors.New("task failed to execute"))
+	}
+}
+
+func (T *taskAny[TResult]) dispatchWork() func(...any) {
+	action := T._thread._task
+	return func(states ...any) {
+		if T._token != nil && T._token.IsCancel() {
+			var zero TResult
+			T._rch <- zero
+			return
+		}
+		action(states...)
+	}
+}
+
+func (T *taskAny[TResult]) capturePanic(err error) {
+	if T.Error() == nil {
+		T.setError(err)
+	}
+	if catcher := T._context.getCatch(); catcher != nil {
+		catcher(err)
+	} else {
+		logf(fmt.Sprintf("%d", T.Id()), err)
+	}
 }
 
 // RunTaskAny create and immediately run asynchronous task instance with
@@ -710,7 +1314,7 @@ func runAny[TResult any](t *taskAny[TResult], cancellationToken *CancellationTok
 func RunTaskAny[TResult any](fn func(...any) TResult, cancellationToken *CancellationToken, states ...any) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		a[len(a)-1].(*taskAny[TResult])._rch <- fn(a...)
+		a[len(a)-1].(*taskAny[TResult])._rch <- fn(a[:len(a)-1]...)
 	}), &contextResult[TResult]{})
 	t.Start(cancellationToken, states...)
 	return t
@@ -754,7 +1358,7 @@ func RunTaskF31[TResult any, T1, T2, T3 any](fn core.F31[T1, T2, T3, TResult], c
 func RunTaskF41[TResult any, T1, T2, T3, T4 any](fn core.F41[T1, T2, T3, T4, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4))
 	}), &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4)
 	return t
@@ -765,7 +1369,7 @@ func RunTaskF41[TResult any, T1, T2, T3, T4 any](fn core.F41[T1, T2, T3, T4, TRe
 func RunTaskF51[TResult any, T1, T2, T3, T4, T5 any](fn core.F51[T1, T2, T3, T4, T5, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5))
 	}), &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5)
 	return t
@@ -776,7 +1380,7 @@ func RunTaskF51[TResult any, T1, T2, T3, T4, T5 any](fn core.F51[T1, T2, T3, T4,
 func RunTaskF61[TResult any, T1, T2, T3, T4, T5, T6 any](fn core.F61[T1, T2, T3, T4, T5, T6, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6))
 	}), &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6)
 	return t
@@ -787,7 +1391,7 @@ func RunTaskF61[TResult any, T1, T2, T3, T4, T5, T6 any](fn core.F61[T1, T2, T3,
 func RunTaskF71[TResult any, T1, T2, T3, T4, T5, T6, T7 any](fn core.F71[T1, T2, T3, T4, T5, T6, T7, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6, p7 T7) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7))
 	}), &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6, p7)
 	return t
@@ -798,7 +1402,7 @@ func RunTaskF71[TResult any, T1, T2, T3, T4, T5, T6, T7 any](fn core.F71[T1, T2,
 func RunTaskF81[TResult any, T1, T2, T3, T4, T5, T6, T7, T8 any](fn func(T1, T2, T3, T4, T5, T6, T7, T8) TResult, cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6, p7 T7, p8 T8) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
 	}), &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6, p7, p8)
 	return t
@@ -809,7 +1413,7 @@ func RunTaskF81[TResult any, T1, T2, T3, T4, T5, T6, T7, T8 any](fn func(T1, T2,
 func NewTaskAny[TResult any](fn func(states ...any) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a)
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[:len(a)-1]...)
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -819,7 +1423,7 @@ func NewTaskAny[TResult any](fn func(states ...any) TResult) TaskAny[TResult] {
 func NewTaskF11[TResult any, T any](fn func(T) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T))
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -829,7 +1433,7 @@ func NewTaskF11[TResult any, T any](fn func(T) TResult) TaskAny[TResult] {
 func NewTaskF21[TResult any, T1, T2 any](fn func(T1, T2) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2))
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -839,7 +1443,7 @@ func NewTaskF21[TResult any, T1, T2 any](fn func(T1, T2) TResult) TaskAny[TResul
 func NewTaskF31[TResult any, T1, T2, T3 any](fn func(T1, T2, T3) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3))
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -849,7 +1453,7 @@ func NewTaskF31[TResult any, T1, T2, T3 any](fn func(T1, T2, T3) TResult) TaskAn
 func NewTaskF41[TResult any, T1, T2, T3, T4 any](fn func(T1, T2, T3, T4) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4))
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -859,7 +1463,7 @@ func NewTaskF41[TResult any, T1, T2, T3, T4 any](fn func(T1, T2, T3, T4) TResult
 func NewTaskF51[TResult any, T1, T2, T3, T4, T5 any](fn func(T1, T2, T3, T4, T5) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5))
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -869,7 +1473,7 @@ func NewTaskF51[TResult any, T1, T2, T3, T4, T5 any](fn func(T1, T2, T3, T4, T5)
 func NewTaskF61[TResult any, T1, T2, T3, T4, T5, T6 any](fn func(T1, T2, T3, T4, T5, T6) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6))
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -879,7 +1483,7 @@ func NewTaskF61[TResult any, T1, T2, T3, T4, T5, T6 any](fn func(T1, T2, T3, T4,
 func NewTaskF71[TResult any, T1, T2, T3, T4, T5, T6, T7 any](fn func(T1, T2, T3, T4, T5, T6, T7) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7))
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -889,7 +1493,7 @@ func NewTaskF71[TResult any, T1, T2, T3, T4, T5, T6, T7 any](fn func(T1, T2, T3,
 func NewTaskF81[TResult any, T1, T2, T3, T4, T5, T6, T7, T8 any](fn func(T1, T2, T3, T4, T5, T6, T7, T8) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
 	t.Ctor(global.get(func(a ...any) {
-		(a[8].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
+		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
 	}), &contextResult[TResult]{})
 	return t
 }
@@ -906,6 +1510,21 @@ func ContinueWith[TIn any, TOut any](src TaskAny[TIn], continued func(result TIn
 func FromResult[TResult any](r TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{_result: r}
 	t.Ctor4Complete()
+	return t
+}
+
+// FromError 创建已完成但处于失败状态的任务。
+//
+// 该任务不占用工作池 worker，适合在安全链路中把已经发生的事件错误继续向调用方
+// 传递，同时避免为了构造错误任务而再次依赖受限的工作池。
+func FromError(err error) Task {
+	if err == nil {
+		return CompletedTask()
+	}
+	t := &task{}
+	t.Ctor(nil, &context{})
+	t._started.Store(true)
+	t.failInline(err)
 	return t
 }
 
@@ -927,16 +1546,27 @@ func FromResult[TResult any](r TResult) TaskAny[TResult] {
 //
 // })
 func WhenAnyResult[TResult any](tasks ...TaskAny[TResult]) TaskAny[TaskAny[TResult]] {
-	return RunTaskAny(func(...any) TaskAny[TResult] {
-		ct := make(chan int, 1)
-		for index, t := range tasks {
-			go func(i int, m TaskAny[TResult]) {
-				m.AsyncWaitHandle().WaitOne(-1)
-				ct <- i
-			}(index, t)
+	for _, task := range tasks {
+		if task == nil {
+			panic("element cannot be nil!")
 		}
-		return tasks[<-ct]
-	}, nil)
+	}
+
+	result := &taskAny[TaskAny[TResult]]{}
+	result.Ctor(nil, &contextResult[TaskAny[TResult]]{})
+	result._started.Store(true)
+	result._state.Store(int32(TaskRunning))
+
+	var once sync.Once
+	for _, task := range tasks {
+		candidate := task
+		addTaskAnyCompletionHook(candidate, func() {
+			once.Do(func() {
+				result.completeInline(candidate)
+			})
+		})
+	}
+	return result
 }
 
 // WhenAllResult asynchronous listening complete or cancel all tasks in the task set.

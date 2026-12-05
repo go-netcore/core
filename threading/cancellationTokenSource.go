@@ -16,6 +16,7 @@ package threading
 
 import (
 	"sync"
+	"time"
 	_ "unsafe"
 )
 
@@ -23,8 +24,11 @@ import (
 // and control them. This class must call the default constructor Ctor
 // to initialize.
 type CancellationTokenSource struct {
-	_token  *CancellationToken
-	_locker sync.Mutex
+	_token       *CancellationToken
+	_locker      sync.Mutex
+	_timer       *time.Timer
+	_disposables []func()
+	_disposed    bool
 }
 
 func (t *CancellationTokenSource) Ctor() {
@@ -39,10 +43,8 @@ func (t *CancellationTokenSource) Token() *CancellationToken {
 
 // Cancel set the token to cancel status.
 func (t *CancellationTokenSource) Cancel() {
-	if !t._token._isCancel.Swap(true) {
-		t._token._event.Set()
-		t._token._callback.Invoke()
-	}
+	t._token.cancel()
+	t.StopAfter()
 }
 
 // CancelAfter a specified time, set the token to cancel state with
@@ -51,10 +53,49 @@ func (t *CancellationTokenSource) CancelAfter(millisecond int) {
 	if millisecond <= 0 {
 		return
 	}
-	go func(s *CancellationTokenSource) {
-		s._token._event.WaitOne(millisecond)
-		s.Cancel()
-	}(t)
+	t._locker.Lock()
+	defer t._locker.Unlock()
+	if t._disposed || t._token.IsCancel() {
+		return
+	}
+	if t._timer != nil {
+		t._timer.Stop()
+		t._timer = nil
+	}
+	t._timer = time.AfterFunc(time.Duration(millisecond)*time.Millisecond, t.Cancel)
+}
+
+// StopAfter stops the timer started by CancelAfter without cancelling the token.
+// It is safe to call multiple times and after the timer has already fired.
+func (t *CancellationTokenSource) StopAfter() {
+	t._locker.Lock()
+	timer := t._timer
+	t._timer = nil
+	t._locker.Unlock()
+	if timer != nil {
+		timer.Stop()
+	}
+}
+
+// Dispose releases resources owned by the source, including the timer and
+// links registered on parent tokens. It does not cancel the token itself.
+// Dispose is idempotent and safe to call concurrently with Cancel.
+func (t *CancellationTokenSource) Dispose() {
+	t.StopAfter()
+
+	t._locker.Lock()
+	if t._disposed {
+		t._locker.Unlock()
+		return
+	}
+	t._disposed = true
+	disposables := t._disposables
+	t._disposables = nil
+	t._locker.Unlock()
+
+	for _, dispose := range disposables {
+		dispose()
+	}
 }
 
 // NewCancellationTokenSource create instance of cancellation token source
@@ -72,17 +113,10 @@ func CreateLinkedTokenSource(tokens ...*CancellationToken) *CancellationTokenSou
 	r.Ctor()
 	for _, token := range tokens {
 		if token != nil {
-			token.Register(func(a []any) {
+			dispose := token.RegisterDisposable(func(a []any) {
 				a[0].(*CancellationTokenSource).Cancel()
 			}, r)
-			r._token.Register(func(a []any) {
-				ct := a[0].(*CancellationToken)
-				if !ct.IsCancel() {
-					ct._event.Set()
-					ct._isCancel.Swap(true)
-					ct._callback.Invoke()
-				}
-			}, token)
+			r._disposables = append(r._disposables, dispose)
 		}
 	}
 	return r

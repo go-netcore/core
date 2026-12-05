@@ -291,7 +291,7 @@ func (p *_parameterInfo) IsIn() bool {
 }
 
 func (p *_parameterInfo) IsOut() bool {
-	return p.isIn
+	return p.isOut
 }
 
 func (p *_parameterInfo) Position() int {

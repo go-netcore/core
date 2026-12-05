@@ -10,18 +10,18 @@ package threading
 //* Create by 18lii 2025-5-29
 //*
 //* Description:
-//* 1. Global pool and local pool are used for current limiting/peak shaving
-//*    of high-frequency operations.
+//* 1. The global pool is the only executor for pseudo threads and does not
+//*    reject work based on a global concurrency limit.
 //*
-//* 2. The global pool is listed using the static method QueueWorkItem.
+//* 2. Local pools apply concurrency quotas and always lease their executors
+//*    from the global pool. A local pool may optionally retain a bounded
+//*    queue while every local lease is active.
 //*
-//* 3. The local pool obtains thread pool localized instances through
-//*    the NewThreadQueueLocal
+//* 3. Idle global executors are reclaimed according to the configured release
+//*    interval and the idle worker limit, which reduces memory usage after
+//*    traffic bursts without limiting active concurrency.
 //*
-//* 4. Asynchronous operation pooling can reduce memory usage, and setting
-//*    max appropriately can reduce CPU load for high-frequency operations.
-//*
-//***************************************************************************
+//**************************************************************************
 
 import (
 	"sync"
@@ -34,37 +34,42 @@ import (
 )
 
 func init() {
-	//str := "Ctor"
-	//fmt.Println(hex.EncodeToString([]byte(str)))
 	global = core.New[*ThreadQueueLocal]()
 	go global.release()
 }
 
 var (
-	cache  sync.Pool
 	global *ThreadQueueLocal
 )
 
-// SetWorkPoolMaxThread set the maximum number of threads that the pseudo thread pool can
-// accommodate, which defaults to 1<<63-1 (approximately infinite) and can be set multiple
-// times.
-//
-// keep the last set value (thread safe).
-func SetWorkPoolMaxThread(count int64) {
-	global.locker.Lock()
-	defer global.locker.Unlock()
-	global.max = count
+const (
+	minLocalWorkPoolMax           int64 = 8
+	minLocalWorkPoolInterval            = 5 * time.Second
+	DefaultWorkPoolMaxIdleWorkers       = 4096
+)
+
+// ThreadPoolStats is a concurrency-safe snapshot of a work pool. Active is the
+// number of executors currently leased by the pool, Idle is the number of cached
+// executors, and Queued is the number of local work items waiting for a lease.
+// Rejected, Created and Reclaimed are monotonic counters for the pool lifetime.
+type ThreadPoolStats struct {
+	MaxConcurrency int64
+	MaxIdleWorker  int
+	QueueCapacity  int
+	Active         int64
+	Idle           int
+	Queued         int
+	Rejected       uint64
+	Created        uint64
+	Reclaimed      uint64
+	Closed         bool
 }
 
-// SetWorkPoolTimeout set timeout for wait thread, after reaching the upper limit of the
-// pseudo thread pool, the default waiting time for available threads is 1000ms.
-//
-// keep the last set value (thread safe).
-//func SetWorkPoolTimeout(t time.Duration) {
-//	global.locker.Lock()
-//	defer global.locker.Unlock()
-//	global.timeout = t
-//}
+type queuedWork struct {
+	work   func(...any)
+	catch  func(error)
+	states []any
+}
 
 // SetWorkPoolReleaseInterval set the interval for releasing idle threads,
 // When the time interval between the last usage timestamp of the thread
@@ -83,12 +88,30 @@ func SetWorkPoolReleaseInterval(t time.Duration) {
 	global.interval = t
 }
 
-// QueueWorkItem for listing tasks in the global thread pool will manage the
-// pseudo threads created by this method. If the thread pool capacity reaches
-// its limit, the SetWorkPoolTimeout method will be blocked for the set time
-// and return a Boolean value indicating whether the listing was successful,
-// The default thread pool capacity is 1<<63-1, Can be set through the
-// SetWorkPoolMaxThread method (thread safe).
+// SetWorkPoolMaxIdle limits the number of global executors retained while
+// idle. The limit only affects cached workers; it never limits active work.
+// Excess idle workers are stopped immediately. Values below one panic.
+func SetWorkPoolMaxIdle(max int) {
+	if max <= 0 {
+		panic("work pool max idle worker must be greater than zero")
+	}
+	global.locker.Lock()
+	global.maxIdle = max
+	retired := global.trimIdleLocked()
+	global.locker.Unlock()
+	for _, executor := range retired {
+		executor.requestStop()
+	}
+}
+
+// GlobalWorkPoolStats returns a concurrency-safe snapshot of the global pool.
+func GlobalWorkPoolStats() ThreadPoolStats {
+	return global.Stats()
+}
+
+// QueueWorkItem enqueues a task in the global thread pool. The global pool has
+// no concurrency limit and always accepts valid work. The Boolean return value
+// is retained for source compatibility with local pools.
 //
 // work: Task delegation to be executed;
 //
@@ -102,27 +125,36 @@ func QueueWorkItem(work func(states ...any), catch func(error), states ...any) b
 // NewThreadQueueLocal crate local thread, The thread pool capacity can be
 // set through the 'max' parameter.
 //
-// max: The maximum number of threads that can be accommodated in a pseudo
-// thread pool, default is 1<<63-1.
+// max: The maximum number of concurrent work items allowed by this local pool.
+// A non-positive value means no local limit. Positive values below 8 panic.
 //
-// default waiting time for available threads is 1000ms
+// The local pool is a concurrency quota over the global executor pool. It does
+// not create or retain its own worker goroutines. Its queue capacity defaults to
+// zero, which preserves the historical behavior of rejecting work immediately
+// when every local lease is active. Use SetQueueCapacity to opt into a bounded
+// queue and backpressure.
 //
-// interval: Idle thread release interval, default is 3600 seconds.
+// interval is retained for source compatibility and is ignored by local pools.
 func NewThreadQueueLocal(max int64, interval time.Duration) *ThreadQueueLocal {
 	w := &ThreadQueueLocal{local: true}
 	w._Ctor(max, interval)
-	go w.release()
 	return w
 }
 
 type ThreadQueueLocal struct {
-	max      int64
-	working  int64
-	waiting  chan *thread
-	interval time.Duration
-	idle     []*thread
-	locker   sync.Mutex
-	local    bool
+	max           int64
+	maxIdle       int
+	working       int64
+	queueCapacity int
+	queue         []queuedWork
+	interval      time.Duration
+	idle          []*thread
+	locker        sync.Mutex
+	local         bool
+	closed        bool
+	rejected      uint64
+	created       uint64
+	reclaimed     uint64
 }
 
 func (t *ThreadQueueLocal) Ctor() {
@@ -131,22 +163,80 @@ func (t *ThreadQueueLocal) Ctor() {
 
 func (t *ThreadQueueLocal) _Ctor(max int64, interval time.Duration) {
 	t.max = 1<<63 - 1
+	t.maxIdle = DefaultWorkPoolMaxIdleWorkers
 	t.working = 0
-	t.waiting = make(chan *thread, 1)
+	t.queueCapacity = 0
+	t.queue = nil
 	t.interval = time.Second * 3600
-	t.idle = make([]*thread, 0)
-	if max > 0 {
-		t.max = max
+	if interval > 0 && interval < minLocalWorkPoolInterval {
+		panic("work pool max thread cannot be less than 5 seconds")
 	}
-	if interval > 0 {
+	if interval >= minLocalWorkPoolInterval {
 		t.interval = interval
+	}
+	t.idle = make([]*thread, 0)
+	if (max < minLocalWorkPoolMax && max > 0) || max < 0 {
+		panic("work pool max thread cannot be less than 8")
+	}
+	if max >= minLocalWorkPoolMax {
+		t.max = max
 	}
 }
 
-// QueueWorkItem enqueue task to thread pool, the pseudo threads created by this
-// method will be managed by the global thread pool. If the thread pool capacity
-// reaches the upper limit, it will block the set timeout and return a Boolean
-// value indicating whether the enqueue is successful.
+// SetQueueCapacity configures a bounded local queue. A positive value allows
+// QueueWorkItem to retain at most that many work items while all local leases
+// are active. Zero disables queueing and keeps the immediate-rejection behavior.
+// Lowering the capacity never drops items that are already queued.
+func (t *ThreadQueueLocal) SetQueueCapacity(capacity int) {
+	if !t.local {
+		panic("global work pool does not support a work queue")
+	}
+	if capacity < 0 {
+		panic("work pool queue capacity cannot be negative")
+	}
+	t.locker.Lock()
+	t.queueCapacity = capacity
+	t.locker.Unlock()
+}
+
+// Close stops accepting new local work. Work already running or queued is
+// allowed to finish. Close is idempotent. It does not stop the global executor
+// pool, which is shared by every local pool.
+func (t *ThreadQueueLocal) Close() {
+	t.locker.Lock()
+	t.closed = true
+	t.locker.Unlock()
+}
+
+// IsClosed reports whether the pool has stopped accepting new work.
+func (t *ThreadQueueLocal) IsClosed() bool {
+	t.locker.Lock()
+	defer t.locker.Unlock()
+	return t.closed
+}
+
+// Stats returns a consistent snapshot of the pool counters.
+func (t *ThreadQueueLocal) Stats() ThreadPoolStats {
+	t.locker.Lock()
+	defer t.locker.Unlock()
+	return ThreadPoolStats{
+		MaxConcurrency: t.max,
+		MaxIdleWorker:  t.maxIdle,
+		QueueCapacity:  t.queueCapacity,
+		Active:         t.working,
+		Idle:           len(t.idle),
+		Queued:         len(t.queue),
+		Rejected:       t.rejected,
+		Created:        t.created,
+		Reclaimed:      t.reclaimed,
+		Closed:         t.closed,
+	}
+}
+
+// QueueWorkItem enqueues a task in the global executor pool. For a local pool,
+// a local concurrency lease is acquired before submitting to the global pool.
+// When every lease is active, the work is either retained by the optional local
+// queue or rejected according to the queue capacity.
 //
 // work: Task delegation to be executed;
 //
@@ -157,26 +247,123 @@ func (t *ThreadQueueLocal) QueueWorkItem(work func(...any), catch func(error), s
 	if work == nil {
 		panic("thread callback cannot be nil")
 	}
+	if t.local {
+		return t.enqueueLocal(queuedWork{work: work, catch: catch, states: states})
+	}
+
+	t.locker.Lock()
+	if t.closed {
+		t.rejected++
+		t.locker.Unlock()
+		return false
+	}
+	t.locker.Unlock()
+
 	e := t.get(work)
 	if e == nil {
 		return false
 	}
-	e.StartParameterized(catch, states...)
+	_, started := e.startWork(work, catch, states...)
+	if !started {
+		t.abandon(e)
+		return false
+	}
 	return true
 }
 
-func (t *ThreadQueueLocal) new() *thread {
-	if obj := cache.Get(); obj != nil {
-		return obj.(*thread)
+// enqueueLocal reserves an executor lease or places the work in the bounded
+// local queue. Queueing does not consume a global executor until a lease becomes
+// available, so a full local pool cannot create an unbounded worker fan-out.
+func (t *ThreadQueueLocal) enqueueLocal(item queuedWork) bool {
+	t.locker.Lock()
+	if t.closed {
+		t.rejected++
+		t.locker.Unlock()
+		return false
 	}
+	if t.working < t.max {
+		t.working++
+		t.locker.Unlock()
+		if t.dispatchLocal(item) {
+			return true
+		}
+		t.completeLocalLease()
+		return false
+	}
+	if t.queueCapacity > 0 && len(t.queue) < t.queueCapacity {
+		t.queue = append(t.queue, item)
+		t.locker.Unlock()
+		return true
+	}
+	t.rejected++
+	t.locker.Unlock()
+	return false
+}
+
+// dispatchLocal submits one work item while the caller already owns a local
+// lease. The deferred completion transfers or releases that lease after the
+// delegate exits, including panic unwinding.
+func (t *ThreadQueueLocal) dispatchLocal(item queuedWork) bool {
+	e := global.get(func(args ...any) {
+		defer t.completeLocalLease()
+		item.work(args...)
+	})
+	if e == nil {
+		return false
+	}
+	_, started := e.startWork(e._task, item.catch, item.states...)
+	if !started {
+		global.abandon(e)
+		return false
+	}
+	return true
+}
+
+// completeLocalLease transfers the finished lease to the next queued item, or
+// releases it when the queue is empty. The transfer keeps the active count
+// stable and avoids acquiring a second lock-protected lease for the same slot.
+func (t *ThreadQueueLocal) completeLocalLease() {
+	for {
+		t.locker.Lock()
+		if len(t.queue) == 0 {
+			if t.working > 0 {
+				t.working--
+			}
+			t.locker.Unlock()
+			return
+		}
+		item := t.queue[0]
+		t.queue[0] = queuedWork{}
+		t.queue = t.queue[1:]
+		t.locker.Unlock()
+
+		if t.dispatchLocal(item) {
+			return
+		}
+	}
+}
+
+// abandon removes an executor that could not start its dispatch from the pool
+// accounting without putting a potentially aborted executor back into the idle
+// list.
+func (t *ThreadQueueLocal) abandon(p *thread) {
+	if p == nil {
+		return
+	}
+	t.locker.Lock()
+	if t.working > 0 {
+		t.working--
+	}
+	t.locker.Unlock()
+	p.requestStop()
+}
+
+func (t *ThreadQueueLocal) new() *thread {
 	e := &thread{
-		_id: guid.NewGuid().ToMicrosoftString(),
-		_work: make(chan struct {
-			states  []any
-			catcher func(err error)
-		}, 1),
-		_event:   &event{_mode: Manual, _signal: make(chan bool, 1)},
-		_abort:   make(chan struct{}),
+		_id:      guid.NewGuid().ToMicrosoftString(),
+		_work:    make(chan *dispatch, 1),
+		_event:   &event{_mode: Manual},
+		_abort:   make(chan struct{}, 1),
 		_dispose: t.dispose,
 	}
 	e._state.Store(Created)
@@ -188,21 +375,13 @@ func (t *ThreadQueueLocal) get(callback func(...any)) *thread {
 	t.locker.Lock()
 	n := len(t.idle) - 1
 	if n < 0 {
-		if t.working < t.max {
-			t.working++
-			t.locker.Unlock()
-			//当为本地池，并且无空闲线程时，尝试从全局空闲队列获取线程
-			if t.local {
-				e = global.get(callback)
-			} else {
-				e = t.new()
-			}
-		} else {
-			return nil
-		}
+		t.working++
+		t.created++
+		t.locker.Unlock()
+		e = t.new()
 	} else {
 		e = t.idle[n]
-		e._event = &event{_mode: Manual, _signal: make(chan bool, 1)}
+		e._event.Reset()
 		t.working++
 		t.idle[n] = nil
 		t.idle = t.idle[:n]
@@ -214,42 +393,69 @@ func (t *ThreadQueueLocal) get(callback func(...any)) *thread {
 
 func (t *ThreadQueueLocal) release() {
 	for {
-		time.Sleep(t.interval)
+		t.locker.Lock()
+		interval := t.interval
+		t.locker.Unlock()
+		time.Sleep(interval)
+
 		t.locker.Lock()
 		now := time.Now()
-		m := len(t.idle)
-		n := 0
-		idl := t.idle
-		var tmp []*thread
-		for n < m && now.Sub(idl[n]._timestamp) > t.interval {
-			n++
+		expired := 0
+		for expired < len(t.idle) && now.Sub(t.idle[expired]._timestamp) > t.interval {
+			expired++
 		}
-		tmp = append(tmp[:0], idl[:n]...)
-		if n > 0 {
-			i := copy(idl, idl[n:])
-			for n = i; n < m; n++ {
-				idl[n] = nil
-			}
-			t.idle = idl[:i]
-		}
+		retired := t.takeIdleLocked(expired)
 		t.locker.Unlock()
-		for i, _ := range tmp {
-			e := tmp[i]
-			tmp[i].Abort()
-			tmp[i] = nil
-			cache.Put(e)
+		stopThreads(retired)
+	}
+}
+
+func (t *ThreadQueueLocal) trimIdleLocked() []*thread {
+	overflow := len(t.idle) - t.maxIdle
+	if overflow <= 0 {
+		return nil
+	}
+	return t.takeIdleLocked(overflow)
+}
+
+func (t *ThreadQueueLocal) takeIdleLocked(count int) []*thread {
+	if count <= 0 {
+		return nil
+	}
+	if count > len(t.idle) {
+		count = len(t.idle)
+	}
+	retired := append([]*thread(nil), t.idle[:count]...)
+	copy(t.idle, t.idle[count:])
+	for i := len(t.idle) - count; i < len(t.idle); i++ {
+		t.idle[i] = nil
+	}
+	t.idle = t.idle[:len(t.idle)-count]
+	t.reclaimed += uint64(count)
+	return retired
+}
+
+func stopThreads(threads []*thread) {
+	for _, executor := range threads {
+		if executor != nil {
+			executor.requestStop()
 		}
 	}
 }
 
 func (t *ThreadQueueLocal) dispose(p *thread) {
-	//伪线程完成后，若已达到线程数量上限，则将线程对象写入等待通道，否则置入空闲队列
-	//p._event = nil
 	t.locker.Lock()
-	defer t.locker.Unlock()
-	t.working--
+	if t.working > 0 {
+		t.working--
+	}
 	p._timestamp = time.Now()
-	p._task = nil
+	if len(t.idle) >= t.maxIdle {
+		t.reclaimed++
+		t.locker.Unlock()
+		p.requestStop()
+		return
+	}
 	p._state.Store(Idle)
 	t.idle = append(t.idle, p)
+	t.locker.Unlock()
 }

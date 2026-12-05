@@ -4,11 +4,11 @@
 
 // Package threading provides the thread-safe pseudo-multithreading implementation.
 //
-// Pseudo-thread is based on goroutine and semaphore encapsulated
-// by channel, it carries a delegation as a task to be executed in
-// the current thread. It's a stateful version of goroutine that
-// allows for querying state, interrupting execution, delaying
-// execution and synchronization.
+// Pseudo-thread Thread interface is an object encapsulated based on
+// goroutine, it carries a delegate as a task to be executed in the
+// current thread. It's a stateful version of goroutine that allows
+// for querying state, interrupting execution, delaying execution
+// and synchronization.
 //
 // The asynchronous-task is a derivative of pseudo-thread, which
 // implements stateful pseudo-asynchronous-task. In addition to
@@ -139,6 +139,28 @@
 //	    fmt.Println("task completed")
 //	}
 //
+// Finally 用于注册无论任务成功、失败还是取消都必须执行的收尾逻辑。
+// 返回任务会等待收尾完成，并继承源任务的取消状态和错误；收尾委托进入全局
+// 伪线程池执行。
+//
+//	RunTask(func(states ...any) {
+//	    // 业务处理
+//	}, nil).Finally(func(states ...any) {
+//	    // 释放资源
+//	})
+//
+// # Task-State
+//
+// TaskStateOf reports Created, Running, Succeeded, Canceled, or Faulted without
+// changing the base Task interface. A task becomes terminal only after its
+// delegate exits; cancellation requested while it is running does not complete
+// Wait or Finally early.
+//
+//	if TaskStateOf(task) == TaskFaulted {
+//	    err := TaskErrorOf(task)
+//	    // handle the retained error
+//	}
+//
 // Both Task and TaskAny interfaces can synchronize wait, use
 // Task.Wait, TaskAny.Wait and TaskAny.Result to block current
 // thread and wait it complete.
@@ -180,19 +202,15 @@
 //
 // # Thread-pool
 //
-// The global thread pool is used in certain situations where the number
-// of threads needs to be limited. Through pooling management, it effectively
-// restricts the occupation of resources.
+// The global thread pool owns all pseudo-thread execution and has no global
+// concurrency limit. Pooling reuses idle executors and reduces allocation after
+// traffic bursts; admission control belongs to local pools or business limits.
+// Up to DefaultWorkPoolMaxIdleWorkers idle executors are cached, and inactive
+// executors are reclaimed after the configured release interval (3600 seconds by
+// default). SetWorkPoolMaxIdle adjusts only the idle cache, never active work.
 //
-// Use SetWorkPoolMaxThread and SetWorkPoolTimeout to set the parameters
-// of pool, use static method QueueWorkItem (...) to enqueue work, for
-// example:
-//
-//	// set the maximum number of threads allowed by the thread pool
-//	SetWorkPoolMaxThread(1 << 16 -1) // 65535
-//
-//	// set the timeout for wait for idle thread
-//	SetWorkPoolTimeout(time.Second)  // 1 second
+// Use the static method QueueWorkItem (...) to enqueue work in the global pool,
+// for example:
 //
 //	// enqueue work in global queue
 //	QueueWorkItem(func(states ...any) {
@@ -201,17 +219,32 @@
 //	    fmt.Println(err.Error())
 //	}, "p1", 1)
 //
-// Use NewThreadQueueLocal to create a local pool, used for situations where
-// it is necessary to limit the number of threads locally:
+// Use NewThreadQueueLocal to create a local concurrency limiter. A local pool
+// leases executors from the global pool and does not create or retain worker
+// goroutines of its own. Positive limits must be at least 8. The interval is
+// retained for source compatibility and ignored by local pools:
 //
-//	// create local pool
-//	local := NewThreadQueueLocal(1 << 16 -1, time.Second, time.Hour)
+//	// limit this listener/tenant to 65535 concurrent work items
+//	local := NewThreadQueueLocal(1 << 16 -1, 0)
 //
 //	local.QueueWorkItem(func(states ...any) {
 //	    fmt.Printf("%s, %d", states[0], states[1]) // "p1, 1"
 //	}, func(err error) {
 //	    fmt.Println(err.Error())
 //	}, "p1", 1)
+//
+// A local pool rejects work immediately once its quota is full by default. Set a
+// positive queue capacity to retain work behind active leases and apply bounded
+// backpressure instead:
+//
+//	local.SetQueueCapacity(1024)
+//	local.QueueWorkItem(work, catch, states...)
+//
+// Close stops accepting new local work while allowing active and queued work to
+// drain. It never stops the shared global executor pool. Stats returns a
+// consistent snapshot of active leases, idle workers, queued work, rejection
+// count, created executors, and reclaimed executors. GlobalWorkPoolStats returns
+// the corresponding snapshot for the global pool.
 //
 // # Cancellation-Token
 //

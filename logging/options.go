@@ -4,7 +4,10 @@
 
 package logging
 
-import "io"
+import (
+	"io"
+	"os"
+)
 
 var __log_level = map[LogLevel]int{
 	DEBUG:       __DEBUG,
@@ -13,16 +16,20 @@ var __log_level = map[LogLevel]int{
 	ERROR:       __ERROR,
 }
 
-// Options for the Logger. This class must call the default
-// constructor Ctor to initialize.
+// Options configures a Logger instance. It is copied when the Logger is created,
+// so different Logger instances do not share writer or buffer state.
 type Options struct {
 	_level       int
 	_enableColor bool
+	_writer      io.Writer
+	_bufferSize  int
 }
 
 func (t *Options) Ctor() {
 	t._level = 0
 	t._enableColor = true
+	t._writer = os.Stdout
+	t._bufferSize = constantDefaultBufferSize
 }
 
 // LogLevel represents current log level.
@@ -39,23 +46,25 @@ func (t *Options) SetLevel(level LogLevel) {
 	}
 }
 
-// SetColor set whether to allow the console to output color logs.
+// SetColor sets whether to allow the console to output color logs.
 //
 // Default is true.
 func (t *Options) SetColor(enable bool) {
 	t._enableColor = enable
 }
 
-// SetWriter set custom writer for the log.
+// SetWriter sets a custom writer for this logger configuration.
 //
 // Default is os.Stdout.
 func (t *Options) SetWriter(writer io.Writer) {
-	w = writer
+	t._writer = writer
 }
 
-// SetBufferSize set the buffer size for the log.
+// SetBufferSize sets the formatting buffer size for this logger configuration.
 //
-// Default is 1024.
+// Default is 32 KiB.
 func (t *Options) SetBufferSize(size int) {
-	c = size
+	if size > 0 {
+		t._bufferSize = size
+	}
 }
