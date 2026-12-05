@@ -1,8 +1,9 @@
 # GO-NETCORE 核心运行时
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/go-netcore/core.svg)](https://pkg.go.dev/github.com/go-netcore/core)
-[![MIT License](https://img.shields.io/github/license/go-netcore/core?color=%230b0&style=flat-square)](https://github.com/go-netcore/core/blob/main/LICENSE.txt)
-[![Release](https://img.shields.io/github/release/go-netcore/core.svg?style=flat-square)](https://github.com/go-netcore/core/releases)
+[![Go 1.21+](https://img.shields.io/badge/Go-1.21%2B-00ADD8?logo=go&style=flat-square)](https://go.dev/dl/)
+[![Apache-2.0 License](https://img.shields.io/badge/license-Apache--2.0-blue.svg?style=flat-square)](https://github.com/go-netcore/core/blob/main/LICENSE)
+[![Latest Tag](https://img.shields.io/github/v/tag/go-netcore/core.svg?style=flat-square)](https://github.com/go-netcore/core/tags)
 
 <div align="left">
 
