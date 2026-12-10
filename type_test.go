@@ -6,6 +6,7 @@ package core
 
 import (
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -707,6 +708,73 @@ func TestType_Pointer(t *testing.T) {
 	}
 }
 
+func TestTypeMetadataCachePreservesInstancePointer(t *testing.T) {
+	first := &TestStruct{Name: "first"}
+	second := &TestStruct{Name: "second"}
+
+	firstType := GetType(first)
+	secondType := GetType(second)
+	sharedType := TypeOf[*TestStruct]()
+
+	if sharedType.Pointer() != 0 {
+		t.Fatalf("TypeOf pointer = %d, want 0", sharedType.Pointer())
+	}
+	if firstType.Pointer() != reflect.ValueOf(first).Pointer() {
+		t.Fatalf("first pointer = %d, want %d", firstType.Pointer(), reflect.ValueOf(first).Pointer())
+	}
+	if secondType.Pointer() != reflect.ValueOf(second).Pointer() {
+		t.Fatalf("second pointer = %d, want %d", secondType.Pointer(), reflect.ValueOf(second).Pointer())
+	}
+	if firstType.Pointer() == secondType.Pointer() {
+		t.Fatal("different instances returned the same pointer view")
+	}
+	if firstType.Guid() != sharedType.Guid() || !firstType.Equals(sharedType) {
+		t.Fatal("instance view and shared metadata disagree on type identity")
+	}
+	if sharedType.Pointer() != 0 {
+		t.Fatal("GetType mutated shared TypeOf metadata")
+	}
+}
+
+func TestTypeOfReturnsSharedMetadata(t *testing.T) {
+	first := TypeOf[TestStruct]()
+	second := TypeOf[TestStruct]()
+	if first != second {
+		t.Fatal("TypeOf did not reuse cached metadata")
+	}
+}
+
+func TestGetTypeValueKeepsZeroPointer(t *testing.T) {
+	typ := GetType(TestStruct{Name: "value"})
+	if typ.Pointer() != 0 {
+		t.Fatalf("value pointer = %d, want 0", typ.Pointer())
+	}
+}
+
+func TestTypeMetadataCacheConcurrentAccess(t *testing.T) {
+	var wait sync.WaitGroup
+	for worker := 0; worker < 32; worker++ {
+		wait.Add(1)
+		go func(worker int) {
+			defer wait.Done()
+			obj := &TestStruct{Name: "worker"}
+			for i := 0; i < 200; i++ {
+				shared := TypeOf[TestStruct]()
+				instance := GetType(obj)
+				if shared.Pointer() != 0 {
+					t.Errorf("shared TypeOf pointer = %d, want 0", shared.Pointer())
+					return
+				}
+				if instance.Pointer() != reflect.ValueOf(obj).Pointer() {
+					t.Errorf("GetType pointer = %d, want %d", instance.Pointer(), reflect.ValueOf(obj).Pointer())
+					return
+				}
+			}
+		}(worker)
+	}
+	wait.Wait()
+}
+
 // ============================================================================
 // Test: Tag
 // ============================================================================
@@ -725,6 +793,13 @@ func TestType_Tag(t *testing.T) {
 
 func BenchmarkGetType(b *testing.B) {
 	obj := TestStruct{Name: "test", Age: 25}
+	for i := 0; i < b.N; i++ {
+		_ = GetType(obj)
+	}
+}
+
+func BenchmarkGetTypePointer(b *testing.B) {
+	obj := &TestStruct{Name: "test", Age: 25}
 	for i := 0; i < b.N; i++ {
 		_ = GetType(obj)
 	}

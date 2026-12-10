@@ -23,9 +23,7 @@ import (
 	"time"
 )
 
-import (
-	"github.com/go-netcore/core/guid"
-)
+import "github.com/go-netcore/core/guid"
 
 // IAsyncResult Asynchronous task basic interface, all asynchronous task
 // classes Task and TaskAny have implemented this interface.

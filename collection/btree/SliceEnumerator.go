@@ -16,27 +16,25 @@ package btree
 import "github.com/go-netcore/core/collection"
 
 type sliceEnumerator[T collection.IComparer[T]] struct {
-	_obj    ValueCollection[T]
+	_values []ValueCollection[T]
 	_index  int
-	_length int
-	_root   []ValueCollection[T]
 }
 
-func (t *sliceEnumerator[T]) Ctor() {}
+func (t *sliceEnumerator[T]) Ctor(values []ValueCollection[T]) {
+	t._values = values
+	t._index = -1
+}
+
 func (t *sliceEnumerator[T]) Current() ValueCollection[T] {
-	if t._index == -1 {
-		panic("invoke 'MoveNext' methoe before take current element")
+	if t._index < 0 || t._index >= len(t._values) {
+		panic("invoke 'MoveNext' method before taking the current element")
 	}
-	return t._obj
+	return t._values[t._index]
 }
 
 func (t *sliceEnumerator[T]) MoveNext() bool {
 	t._index++
-	next := t._index < t._length
-	if next {
-		t._obj = t._root[t._index]
-	}
-	return next
+	return t._index < len(t._values)
 }
 
 func (t *sliceEnumerator[T]) Reset() {

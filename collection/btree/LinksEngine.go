@@ -23,15 +23,13 @@ func (t *linksEngine[T]) Ctor(slice []T) {
 	t.linksResolver.Ctor(len(slice))
 }
 
-func (t *linksEngine[T]) GetContext(pos location, act selector, root ILinksNode[T]) *site[T, ILinksNode[T]] {
-	return &site[T, ILinksNode[T]]{pos, act, root}
-}
-
 func (t *linksEngine[T]) Build(slice []T) ILinksTree[T] {
-	count := len(slice)
-	for i := 0; i < count; i++ {
-		data := &node4links[T]{_value: ValueCollection[T]{slice[i]}, _layer: 1} /* 更新上下文中的当前节点值 */
-		t.root = t.Resolve(t.GetContext(0, attach, t.root), data)               /* 调用添加方法 */
+	t.linksResolver.root = nil
+	count := 0
+	for _, value := range slice {
+		if t.linksResolver.Add(value) {
+			count++
+		}
 	}
-	return &linksTree[T]{t, count}
+	return &linksTree[T]{linksEngine: t, _count: count}
 }

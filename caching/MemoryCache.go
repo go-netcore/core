@@ -7,6 +7,7 @@ package caching
 import (
 	"container/list"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-netcore/core/threading"
@@ -28,75 +29,106 @@ type memoryCacheEntry struct {
 // MemoryCache is a concurrency-safe, bounded in-memory cache.
 type MemoryCache struct {
 	_locker      sync.Mutex
+	_initLocker  sync.Mutex
 	_items       map[string]*memoryCacheEntry
 	_lru         *list.List
 	_maxEntries  int
 	_cleanup     time.Duration
 	_stop        chan struct{}
-	_initOnce    sync.Once
+	_initialized atomic.Bool
+	_cleanupOnce sync.Once
 	_disposeOnce sync.Once
 }
 
 // Ctor initializes a cache with production defaults.
 func (t *MemoryCache) Ctor() {
-	t.init(defaultMemoryCacheMaxEntries, defaultMemoryCacheCleanupInterval)
+	t.initialize(defaultMemoryCacheMaxEntries, defaultMemoryCacheCleanupInterval, false)
 }
 
-// NewMemoryCache creates a cache with a bounded number of entries.
-func NewMemoryCache(maxEntries int) *MemoryCache {
-	cache := &MemoryCache{}
-	cache.init(maxEntries, defaultMemoryCacheCleanupInterval)
-	return cache
+// Ctor_ initializes a cache with a bounded number of entries.
+func (t *MemoryCache) Ctor_(maxEntries int) {
+	t.initialize(maxEntries, defaultMemoryCacheCleanupInterval, true)
 }
 
-// NewMemoryCacheWithCleanup creates a cache with explicit capacity and cleanup
-// interval. Zero selects the default one-minute interval; a negative interval
-// disables the background cleanup loop.
-func NewMemoryCacheWithCleanup(maxEntries int, cleanupInterval time.Duration) *MemoryCache {
-	cache := &MemoryCache{}
-	cache.init(maxEntries, cleanupInterval)
-	return cache
+// Ctor__ initializes a cache with explicit capacity and cleanup interval.
+// Zero selects the default one-minute interval; a negative interval disables
+// the background cleanup loop.
+func (t *MemoryCache) Ctor__(maxEntries int, cleanupInterval time.Duration) {
+	t.initialize(maxEntries, cleanupInterval, true)
 }
 
-func (t *MemoryCache) init(maxEntries int, cleanupInterval time.Duration) {
-	t._initOnce.Do(func() {
-		if maxEntries <= 0 {
-			maxEntries = defaultMemoryCacheMaxEntries
-		}
-		if cleanupInterval == 0 {
-			cleanupInterval = defaultMemoryCacheCleanupInterval
-		}
+func (t *MemoryCache) initialize(maxEntries int, cleanupInterval time.Duration, override bool) {
+	if maxEntries <= 0 {
+		maxEntries = defaultMemoryCacheMaxEntries
+	}
+	if cleanupInterval == 0 {
+		cleanupInterval = defaultMemoryCacheCleanupInterval
+	}
+
+	t._initLocker.Lock()
+	defer t._initLocker.Unlock()
+	if !t._initialized.Load() {
 		t._items = make(map[string]*memoryCacheEntry)
 		t._lru = list.New()
 		t._maxEntries = maxEntries
 		t._cleanup = cleanupInterval
 		t._stop = make(chan struct{})
-		if cleanupInterval > 0 {
-			go t.cleanupLoop(cleanupInterval)
-		}
-	})
+		t._initialized.Store(true)
+		return
+	}
+	if !override {
+		return
+	}
+
+	// ginject calls the parameterless Ctor before the selected injected
+	// constructor. Apply explicit constructor values before the first cache
+	// operation starts the cleanup loop.
+	t._locker.Lock()
+	t._maxEntries = maxEntries
+	t._locker.Unlock()
+	t._cleanup = cleanupInterval
 }
 
 func (t *MemoryCache) ensureInit() {
-	t.init(defaultMemoryCacheMaxEntries, defaultMemoryCacheCleanupInterval)
+	t.ensureInitialized()
+	t._cleanupOnce.Do(t.startCleanupLoop)
+}
+
+func (t *MemoryCache) ensureInitialized() {
+	if t._initialized.Load() {
+		return
+	}
+	t.initialize(defaultMemoryCacheMaxEntries, defaultMemoryCacheCleanupInterval, false)
+}
+
+func (t *MemoryCache) startCleanupLoop() {
+	t._initLocker.Lock()
+	interval := t._cleanup
+	stop := t._stop
+	t._initLocker.Unlock()
+	if interval > 0 {
+		go t.cleanupLoop(interval, stop)
+	}
 }
 
 // Dispose stops the background cleanup loop. It is safe to call more than once.
 func (t *MemoryCache) Dispose() {
-	t.ensureInit()
+	t.ensureInitialized()
 	t._disposeOnce.Do(func() {
+		t._initLocker.Lock()
+		defer t._initLocker.Unlock()
 		close(t._stop)
 	})
 }
 
-func (t *MemoryCache) cleanupLoop(interval time.Duration) {
+func (t *MemoryCache) cleanupLoop(interval time.Duration, stop <-chan struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ticker.C:
 			t.removeExpired(time.Now())
-		case <-t._stop:
+		case <-stop:
 			return
 		}
 	}

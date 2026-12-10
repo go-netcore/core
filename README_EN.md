@@ -11,7 +11,7 @@ This module is the core runtime of the GO-NETCORE framework, implemented in [Go]
 core/                 # provides support for retrieving type information and manipulating objects at run time
   ├── caching/        # cache contract and in-memory implementation
   ├── collection/     # definition and implementation of collection related interfaces
-  │     ├── btree/    # experimental tree implementation; not for production
+  │     ├── btree/    # ordered in-memory tree; controlled use, not yet production GA
   │     └── generic/  # generic collection data structures
   ├── guid/           # generate globally unique identifiers
   ├── IO/             # I/O stream abstractions and file watching
@@ -30,6 +30,52 @@ core/                 # provides support for retrieving type information and man
 * The object must have a constructor.
 * Any method whose name starts with `Ctor` is treated as a constructor.
 * Every type created through `core.New` or `core.CreateInstance` must provide a parameterless `Ctor` method as its default constructor.
+
+### Install
+
+```bash
+go get github.com/go-netcore/core@v1.0.3
+```
+
+### Quick start
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/go-netcore/core"
+)
+
+type Greeter struct {
+    _name string
+}
+
+func (t *Greeter) Ctor() {}
+
+func (t *Greeter) CtorName(name string) {
+    t._name = name
+}
+
+func (t *Greeter) Greeting() string {
+    return "hello, " + t._name
+}
+
+func main() {
+    greeter := core.New[*Greeter]("GO-NETCORE")
+    fmt.Println(greeter.Greeting())
+    fmt.Println(core.TypeOf[*Greeter]().FullName())
+}
+```
+
+### Module boundaries
+
+`core` provides runtime primitives and abstractions only. It does not host applications, serve HTTP requests, route URLs, load configuration files, or implement a dependency-injection container. Those responsibilities belong to `hosting`, `http`, `routing`, `configuration`, and `ginject`.
+
+### Lifecycle and concurrency
+
+Types explicitly documented as concurrency-safe, such as `MemoryCache` and `CancellationTokenSource`, may be shared by goroutines. Collections and trees do not generally guard concurrent writes; callers must synchronize mutable instances. Cache owners must call `Dispose` when the background cleanup loop is no longer needed.
 
 ### Constructor
 Pointer receivers are recommended for `Ctor` methods so they can initialize object fields:

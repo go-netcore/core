@@ -6,11 +6,55 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-netcore/core"
 	"github.com/go-netcore/core/threading"
 )
 
+func TestMemoryCacheConstructors(t *testing.T) {
+	defaults := core.New[*MemoryCache]()
+	defer defaults.Dispose()
+	if defaults._maxEntries != defaultMemoryCacheMaxEntries {
+		t.Fatalf("default max entries = %d, want %d", defaults._maxEntries, defaultMemoryCacheMaxEntries)
+	}
+	if defaults._cleanup != defaultMemoryCacheCleanupInterval {
+		t.Fatalf("default cleanup interval = %s, want %s", defaults._cleanup, defaultMemoryCacheCleanupInterval)
+	}
+
+	bounded := core.New[*MemoryCache](3)
+	defer bounded.Dispose()
+	if bounded._maxEntries != 3 {
+		t.Fatalf("bounded max entries = %d, want 3", bounded._maxEntries)
+	}
+
+	cleanup := core.New[*MemoryCache](7, 2*time.Millisecond)
+	defer cleanup.Dispose()
+	if cleanup._maxEntries != 7 || cleanup._cleanup != 2*time.Millisecond {
+		t.Fatalf("explicit constructor = (%d, %s), want (7, 2ms)", cleanup._maxEntries, cleanup._cleanup)
+	}
+}
+
+func TestMemoryCacheInjectedConstructorOverridesDefaultInitialization(t *testing.T) {
+	cache := core.New[*MemoryCache]()
+	cache.Ctor_(2)
+	defer cache.Dispose()
+
+	cache.Set("a", []byte("a"), Options{})
+	cache.Set("b", []byte("b"), Options{})
+	cache.Set("c", []byte("c"), Options{})
+	if cache._maxEntries != 2 || len(cache._items) != 2 {
+		t.Fatalf("injected constructor left %d entries with max %d, want 2 and 2", len(cache._items), cache._maxEntries)
+	}
+
+	cleanup := core.New[*MemoryCache]()
+	cleanup.Ctor__(3, -time.Second)
+	defer cleanup.Dispose()
+	if cleanup._maxEntries != 3 || cleanup._cleanup != -time.Second {
+		t.Fatalf("injected cleanup constructor = (%d, %s), want (3, -1s)", cleanup._maxEntries, cleanup._cleanup)
+	}
+}
+
 func TestMemoryCacheCopiesInputAndOutput(t *testing.T) {
-	cache := NewMemoryCache(10)
+	cache := core.New[*MemoryCache](10)
 	defer cache.Dispose()
 	value := []byte("original")
 	cache.Set("key", value, Options{})
@@ -27,7 +71,7 @@ func TestMemoryCacheCopiesInputAndOutput(t *testing.T) {
 }
 
 func TestMemoryCacheRelativeExpiration(t *testing.T) {
-	cache := NewMemoryCache(10)
+	cache := core.New[*MemoryCache](10)
 	defer cache.Dispose()
 	cache.Set("key", []byte("value"), Options{AbsoluteExpirationRelativeToNow: 20 * time.Millisecond})
 	if cache.Get("key") == nil {
@@ -40,7 +84,7 @@ func TestMemoryCacheRelativeExpiration(t *testing.T) {
 }
 
 func TestMemoryCacheSlidingExpirationAndRefresh(t *testing.T) {
-	cache := NewMemoryCache(10)
+	cache := core.New[*MemoryCache](10)
 	defer cache.Dispose()
 	cache.Set("key", []byte("value"), Options{SlidingExpiration: 50 * time.Millisecond})
 	time.Sleep(30 * time.Millisecond)
@@ -56,7 +100,7 @@ func TestMemoryCacheSlidingExpirationAndRefresh(t *testing.T) {
 }
 
 func TestMemoryCacheEvictsLeastRecentlyUsed(t *testing.T) {
-	cache := NewMemoryCache(2)
+	cache := core.New[*MemoryCache](2)
 	defer cache.Dispose()
 	cache.Set("a", []byte("a"), Options{})
 	cache.Set("b", []byte("b"), Options{})
@@ -73,7 +117,7 @@ func TestMemoryCacheEvictsLeastRecentlyUsed(t *testing.T) {
 }
 
 func TestMemoryCacheRejectsMixedExpiration(t *testing.T) {
-	cache := NewMemoryCache(10)
+	cache := core.New[*MemoryCache](10)
 	defer cache.Dispose()
 	defer func() {
 		if recover() == nil {
@@ -87,7 +131,7 @@ func TestMemoryCacheRejectsMixedExpiration(t *testing.T) {
 }
 
 func TestMemoryCacheAsyncAndConcurrentAccess(t *testing.T) {
-	cache := NewMemoryCache(64)
+	cache := core.New[*MemoryCache](64)
 	defer cache.Dispose()
 	task := cache.SetAsync("key", []byte("value"), Options{}, nil)
 	task.Wait()
@@ -115,13 +159,13 @@ func TestMemoryCacheAsyncAndConcurrentAccess(t *testing.T) {
 }
 
 func TestMemoryCacheDisposeIsIdempotent(t *testing.T) {
-	cache := NewMemoryCacheWithCleanup(10, time.Millisecond)
+	cache := core.New[*MemoryCache](10, time.Millisecond)
 	cache.Dispose()
 	cache.Dispose()
 }
 
 func TestMemoryCacheCancelledAsyncTask(t *testing.T) {
-	cache := NewMemoryCache(10)
+	cache := core.New[*MemoryCache](10)
 	defer cache.Dispose()
 	source := threading.NewCancellationTokenSource()
 	source.Cancel()

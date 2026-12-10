@@ -232,7 +232,7 @@ func (m *_methodInfo) Call(instance any, args []any) []any {
 }
 
 func (m *_methodInfo) GetReceiver() Type {
-	return _typeof(m.RuntimeMethodHandle().Type.In(0), &_type{})
+	return _typeof(m.RuntimeMethodHandle().Type.In(0), nil)
 }
 
 func (m *_methodInfo) GetParameters(position bool) []ParameterInfo {
@@ -245,7 +245,7 @@ func (m *_methodInfo) GetParameters(position bool) []ParameterInfo {
 		param.isIn = position
 		param.isOut = !position
 		param.position = i
-		param.parameterType = _typeof(p, &_type{})
+		param.parameterType = _typeof(p, nil)
 		params[i] = &param
 	}
 	return params

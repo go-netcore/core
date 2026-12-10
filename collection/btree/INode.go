@@ -19,6 +19,8 @@ package btree
 import "github.com/go-netcore/core/collection"
 
 type INode[T collection.IComparer[T], TResult any] interface {
+	// Value returns a view owned by the tree. Callers must not mutate or retain
+	// it beyond the lifetime of the traversal or node access that produced it.
 	Value() ValueCollection[T]
 	Less() TResult
 	More() TResult

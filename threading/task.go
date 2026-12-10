@@ -21,11 +21,10 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-
-	"github.com/go-netcore/core"
 )
 
 import (
+	"github.com/go-netcore/core"
 	"github.com/go-netcore/core/guid"
 )
 
@@ -125,10 +124,12 @@ type Task interface {
 	// Catch exception in task runtime, 'catcher' is exception handling delegation.
 	// during panic, asynchronous processing using 'catcher' delegate.
 	Catch(catcher func(error)) Task
-	// Finally 注册在任务完成、失败或取消后都执行的收尾委托。
-	//
-	// 返回任务会等待收尾委托完成后，继承原任务的成功、取消状态和错误；
-	// 收尾委托自身发生 panic 时，在无原任务错误的情况下转为任务错误。
+	// Final registration is a final commission that is executed after task
+	// completion, failure, or cancellation. The return task will wait for the
+	// status, and errors of completion of the closing delegation, inheriting
+	// the success, cancellationthe original task; When a panic occurs in the
+	// final commission, it is converted to a task error without the original
+	// task error.
 	Finally(continued func(states ...any), states ...any) Task
 	lifetime() *CancellationToken
 }
@@ -223,6 +224,16 @@ func addTaskCompletionHook(task Task, hook func()) {
 		task.Wait()
 		invokeCompletionHook(hook)
 	}()
+}
+
+// WhenCompleted registers a callback that runs exactly once after the task
+// reaches a terminal state. For package tasks the callback runs on the
+// completing goroutine without creating another Task or worker-pool job.
+func WhenCompleted(task Task, callback func()) {
+	if task == nil || callback == nil {
+		return
+	}
+	addTaskCompletionHook(task, callback)
 }
 
 func addTaskAnyCompletionHook[TResult any](task TaskAny[TResult], hook func()) {
@@ -333,7 +344,8 @@ func (T *task) ContinueWith(continued func(...any), states ...any) Task {
 	return t
 }
 
-// Finally 注册在任务完成、失败或取消后都执行的收尾委托。
+// Finally Register a closing commission that is executed after
+// task completion, failure, or cancellation.
 func (T *task) Finally(continued func(states ...any), states ...any) Task {
 	return newFinallyTask(T, continued, states...)
 }
@@ -461,9 +473,6 @@ func (T *task) addCompletionHook(hook func()) {
 
 func (T *task) lifetime() *CancellationToken {
 	return T._token
-}
-func (T *task) cancel() {
-	T.cancelInline()
 }
 
 func run(t *task, ct *CancellationToken, states ...any) {
@@ -825,17 +834,60 @@ func WhenAllTask(tasks ...Task) Task {
 	}, nil)
 }
 
-// CompletedTask get a Task instance that is in a completed state.
-func CompletedTask() Task {
-	t := &task{}
-	t.Ctor_()
-	return t
+type completedWaitHandle struct{}
+
+func (completedWaitHandle) WaitOne(int) <-chan bool {
+	ready := make(chan bool, 1)
+	ready <- true
+	return ready
 }
 
-// ContinueWithTask 在 source 成功、失败或取消后执行 continuation，并等待其返回的任务完成。
+// completedTask is an immutable, allocation-free successful task value.
+type completedTask struct{}
+
+func (completedTask) Id() uint64                       { return 0 }
+func (completedTask) IsCompleted() bool                { return true }
+func (completedTask) IsCanceled() bool                 { return false }
+func (completedTask) AsyncWaitHandle() WaitHandle      { return completedWaitHandle{} }
+func (completedTask) Start(*CancellationToken, ...any) {}
+func (completedTask) Wait() Task                       { return completedTask{} }
+func (completedTask) Catch(func(error)) Task           { return completedTask{} }
+func (completedTask) lifetime() *CancellationToken     { return nil }
+func (completedTask) TaskState() TaskState             { return TaskSucceeded }
+func (completedTask) Error() error                     { return nil }
+func (completedTask) addCompletionHook(hook func())    { invokeCompletionHook(hook) }
+func (completedTask) ContinueWith(continued func(...any), states ...any) Task {
+	return runCompletedAction(continued, states...)
+}
+func (completedTask) Finally(continued func(...any), states ...any) Task {
+	return runCompletedAction(continued, states...)
+}
+
+func runCompletedAction(action func(...any), states ...any) (result Task) {
+	if action == nil {
+		return completedTask{}
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result = FromError(fmt.Errorf("task panic: %v", recovered))
+		}
+	}()
+	action(states...)
+	return completedTask{}
+}
+
+// CompletedTask gets an immutable task that is already in a successful state.
+// It does not allocate or enqueue work.
+func CompletedTask() Task {
+	return completedTask{}
+}
+
+// ContinueWithTask runs continuation after source succeeds, fails, or is canceled,
+// and waits for the task returned by continuation to complete.
 //
-// continuation 委托进入全局伪线程池执行；source 与 continuation 返回任务的终态均通过
-// 完成钩子衔接，不再为每个延续链创建等待 goroutine。
+// The continuation delegate is dispatched to the global pseudo-thread pool. The
+// terminal states of source and the returned task are chained through completion
+// hooks, so no waiting goroutine is created for each continuation.
 func ContinueWithTask(source Task, continuation func(error) Task) Task {
 	if source == nil {
 		panic("continue source task cannot be nil")
@@ -875,10 +927,12 @@ func ContinueWithTask(source Task, continuation func(error) Task) Task {
 	return result
 }
 
-// ContinueWithTaskResult 在 source 结束后执行 continuation，并采用其返回结果任务的状态和值。
+// ContinueWithTaskResult runs continuation after source reaches a terminal state
+// and adopts the state and value of the returned result task.
 //
-// continuation 委托进入全局伪线程池执行；source 与 continuation 返回结果任务的终态均通过
-// 完成钩子衔接，不再为每个延续链创建等待 goroutine。
+// The continuation delegate is dispatched to the global pseudo-thread pool. The
+// terminal states of source and the returned result task are chained through
+// completion hooks, so no waiting goroutine is created for each continuation.
 func ContinueWithTaskResult[TResult any](source Task, continuation func(error) TaskAny[TResult]) TaskAny[TResult] {
 	if source == nil {
 		panic("continue source task cannot be nil")
@@ -1125,10 +1179,6 @@ func (T *taskAny[TResult]) cancelInline() {
 
 func (T *taskAny[TResult]) lifetime() *CancellationToken {
 	return T._token
-}
-
-func (T *taskAny[TResult]) cancel() {
-	T.cancelInline()
 }
 
 func (T *taskAny[TResult]) Start(cancellationToken *CancellationToken, states ...any) {

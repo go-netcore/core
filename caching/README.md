@@ -20,7 +20,7 @@
 ## 示例
 
 ```go
-cache := caching.NewMemoryCache(10_000)
+cache := core.New[*caching.MemoryCache](10_000)
 defer cache.Dispose()
 
 cache.Set("key", []byte("value"), caching.Options{

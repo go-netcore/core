@@ -15,38 +15,37 @@ package btree
 import "github.com/go-netcore/core/collection"
 
 type linksEnumerator[T collection.IComparer[T]] struct {
-	_obj  ValueCollection[T]
-	_chan chan ILinksNode[T]
-	_root ILinksNode[T]
+	_values []ValueCollection[T]
+	_index  int
 }
 
 func (t *linksEnumerator[T]) Ctor(root ILinksNode[T], count int) {
-	t._root = root
-	t._chan <- root
+	t._values = make([]ValueCollection[T], 0, count)
+	collectLinkValues(root, &t._values)
+	t._index = -1
 }
 
 func (t *linksEnumerator[T]) Current() ValueCollection[T] {
-	return t._obj
+	if t._index < 0 || t._index >= len(t._values) {
+		panic("invoke 'MoveNext' method before taking the current element")
+	}
+	return t._values[t._index]
 }
 
 func (t *linksEnumerator[T]) MoveNext() bool {
-	select {
-	case node := <-t._chan:
-		if node != nil {
-			t._obj = node.Value()
-		}
-		if node.Less() != nil {
-			t._chan <- node.Less()
-		}
-		if node.More() != nil {
-			t._chan <- node.More()
-		}
-		return true
-	default:
-		return false
-	}
+	t._index++
+	return t._index < len(t._values)
 }
 
 func (t *linksEnumerator[T]) Reset() {
-	t._chan = make(chan ILinksNode[T])
+	t._index = -1
+}
+
+func collectLinkValues[T collection.IComparer[T]](node ILinksNode[T], result *[]ValueCollection[T]) {
+	if node == nil {
+		return
+	}
+	collectLinkValues(node.Less(), result)
+	*result = append(*result, node.Value())
+	collectLinkValues(node.More(), result)
 }

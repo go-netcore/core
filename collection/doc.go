@@ -11,7 +11,7 @@
 // # Structure
 //
 //	collection\        # definition and implementation of collection related interfaces
-//	  │── btree\       # implementation of binary tree(for Experimental Use)
+//	  │── btree\       # ordered in-memory tree (controlled use; not yet production GA)
 //	  │── generic\     # some general utility classes
 //	  └── go.mod
 //
@@ -41,6 +41,6 @@ package collection
 
 // @ Create by 18lii 2022-4-17
 //   collection\        # definition and implementation of collection related interfaces
-//     │── bint\     # implementation of binary tree(for Experimental Use)
+//     │── btree\    # ordered in-memory tree (controlled use; not yet production GA)
 //     │── generic\  # thread safe dictionary (encapsulation of 'sync.Map')
 //     └── go.mod

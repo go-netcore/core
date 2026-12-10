@@ -15,22 +15,25 @@ package btree
 
 import "github.com/go-netcore/core/collection"
 
+// ILinksTree is a mutable AVL tree. It provides no internal synchronization;
+// callers must serialize all access when the tree may be shared by goroutines.
 type ILinksTree[T collection.IComparer[T]] interface {
 	// IsReadOnly represents whether it is a read-only tree.
 	IsReadOnly() bool
-	// Search the specified element.
+	// Search returns a copy of the values stored at the matching node.
 	Search(T) []T
-	// Add element.
+	// Add inserts an element. It is not safe for concurrent use.
 	Add(value T)
 	Contains(value T) bool
-	// Remove specified element.
+	// Remove deletes one matching element. It is not safe for concurrent use.
 	Remove(value T) bool
 	Clear()
 	Count() int
-	// GetEnumerator get the iterator of the tree
+	// GetEnumerator returns an in-order iterator. Its Current values are
+	// borrowed node views and must not be mutated or retained by the caller.
 	GetEnumerator() collection.IEnumerator[ValueCollection[T]]
 	// DLR is preorder Traversal, and use the parameter 'action' delegation
-	// to process nodes, depth first.
+	// to process nodes, depth first. ILinksNode.Value returns a borrowed view.
 	DLR(node ILinksNode[T], action func(ILinksNode[T]))
 	// LDR is inorder traversal, and use the parameter 'action' delegation
 	// to process nodes, depth first.
@@ -41,9 +44,12 @@ type ILinksTree[T collection.IComparer[T]] interface {
 	// BFS is level-order traversal, and use the parameter 'action' delegation
 	// to process nodes, breadth first.
 	BFS(node ILinksNode[T], action func(ILinksNode[T]))
-	// ToLinks build a balanced binary tree based on slices and return the
-	// binary tree in array form.
+	// ToLinks returns the mutable root node, or nil for an empty tree.
 	ToLinks() ILinksNode[T]
+	// ToList returns an in-order copy of node values.
 	ToList() collection.List[ValueCollection[T]]
+	// ToArray returns an in-order copy of node values.
 	ToArray() []ValueCollection[T]
+	// ToValues returns all values in ascending order, including duplicates.
+	ToValues() []T
 }

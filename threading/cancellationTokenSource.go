@@ -24,7 +24,7 @@ import (
 // and control them. This class must call the default constructor Ctor
 // to initialize.
 type CancellationTokenSource struct {
-	_token       *CancellationToken
+	_token       CancellationToken
 	_locker      sync.Mutex
 	_timer       *time.Timer
 	_disposables []func()
@@ -32,13 +32,12 @@ type CancellationTokenSource struct {
 }
 
 func (t *CancellationTokenSource) Ctor() {
-	t._token = &CancellationToken{}
 	t._token.Ctor()
 }
 
 // Token get cancellation token.
 func (t *CancellationTokenSource) Token() *CancellationToken {
-	return t._token
+	return &t._token
 }
 
 // Cancel set the token to cancel status.

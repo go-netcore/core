@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 // Package core provides underlying support for GO-NETCORE framework.
@@ -16,7 +16,7 @@
 //	core/                 # underlying implementation
 //	  ├── caching/        # abstract definition of cache
 //	  ├── collection/     # definition and implementation of collection related interfaces
-//	  │     ├── btree/    # implementation of binary tree(for Experimental Use)
+//	  │     ├── btree/    # ordered in-memory tree (controlled use; not yet production GA)
 //	  │     └── generic/  # the implementation of a universal collection data structure.
 //	  ├── guid/           # generate globally unique identifiers
 //	  ├── IO/             # wrapper of I/O stream
@@ -27,6 +27,8 @@
 // the corresponding document for details of the sub package。
 //
 // # Requirement
+//
+// Go 1.21 or later is required. The module has no external module dependencies.
 //
 //  1. The object must have a constructor.
 //  2. In the methods of an object, any method named with the 'Ctor' prefix is considered a constructor.
@@ -222,12 +224,18 @@
 //	// hello world
 //	// completed
 //
-// # Off topic
+// # Concurrency and lifecycle
 //
-// Some methods in the package are implemented using assembly to improve
-// performance, and have been coded using a general CPU architecture as
-// much as possible. If there are any incompatible situations, please
-// submit the issue. Thanks a lot !^_^
+// Types explicitly documented as concurrency-safe, such as MemoryCache and
+// CancellationTokenSource, may be shared by goroutines. Collection and tree
+// values do not generally provide concurrent-write protection unless their
+// package documentation states otherwise. Callers must synchronize access to
+// mutable state. Cache owners must call Dispose when a background cleanup loop
+// is no longer needed.
+//
+// This package does not host applications, serve HTTP requests, route URLs,
+// load configuration files, or implement a dependency-injection container.
+// Those responsibilities belong to separate GO-NETCORE modules.
 //
 // # Core Object
 //
@@ -245,5 +253,3 @@
 // EVENT_A0 ~ EVENT_A9,
 // Object[T]
 package core
-
-// @ Create by 18lii 2021-11-7

@@ -14,27 +14,26 @@ package btree
 import "github.com/go-netcore/core/collection"
 
 type engine[T collection.IComparer[T]] struct {
-	_links *linksEngine[T]
-	_slice *sliceEngine[T]
-	_tree  []T
+	_links     *linksEngine[T]
+	_linksTree ILinksTree[T]
+	_tree      []T
 }
 
 func (t *engine[T]) Ctor(slice []T) {
 	t._links = &linksEngine[T]{}
 	t._links.Ctor(slice)
-	t._tree = slice
+	t._tree = append([]T(nil), slice...)
 }
 
 func (t *engine[T]) GetLinksTree() ILinksTree[T] {
-	t._slice = &sliceEngine[T]{_links: t._links.Build(t._tree)}
-	t._slice.Ctor()
-	return t._slice._links
+	if t._linksTree == nil {
+		t._linksTree = t._links.Build(t._tree)
+	}
+	return t._linksTree
 }
 
 func (t *engine[T]) GetSliceTree() ISliceTree[T] {
-	if t._links.root == nil {
-		t._slice = &sliceEngine[T]{_links: t._links.Build(t._tree)}
-		t._slice.Ctor()
-	}
-	return t._slice.Build()
+	slice := &sliceEngine[T]{}
+	slice.Ctor(t.GetLinksTree())
+	return slice.Build()
 }

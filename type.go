@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 // The Type is object type information interface, contains basic information
@@ -212,7 +213,7 @@ func (t *_type) GetField(name string) (FieldInfo, bool) {
 			MemberInfo: &_memberInfo{name: name, memberType: Field, declaringType: t},
 			name:       field.Name,
 			tag:        field.Tag,
-			fieldType:  _typeof(field.Type, &_type{}),
+			fieldType:  _typeof(field.Type, nil),
 		}
 		return &fi, ok
 	} else {
@@ -224,7 +225,7 @@ func (t *_type) GetElementType() Type {
 	typ := t.ReflectionReference()
 	switch typ.Kind() {
 	case reflect.Pointer, reflect.Slice, reflect.Array, reflect.Chan, reflect.Map:
-		return _typeof(typ.Elem(), &_type{})
+		return _typeof(typ.Elem(), nil)
 	default:
 		return nil
 	}
@@ -273,7 +274,7 @@ func (t *_type) GetMethod(name string) (MethodInfo, bool) {
 		num := method.Type.NumOut()
 		retyp := make([]Type, num)
 		for i := 0; i < num; i++ {
-			retyp[i] = _typeof(method.Type.Out(i), &_type{})
+			retyp[i] = _typeof(method.Type.Out(i), nil)
 		}
 		isCtor := strings.HasPrefix(name, __ctor_)
 		var member *_memberInfo
@@ -399,7 +400,7 @@ func GetHashCode(obj any) uint32 {
 	if typ == nil {
 		__panic()
 	}
-	return _typeof(typ, &_type{}).hash
+	return _typeof(typ, nil).hash
 }
 
 // Get pointer to instances of any type
@@ -416,14 +417,40 @@ func _ptr(obj any) uintptr {
 	}
 }
 
-// Build an instance of packaged type information
+var __typeMetadataCache sync.Map // map[reflect.Type]*_type
+
+// _typeof returns shared immutable type metadata. A per-instance view is
+// created only when the caller supplies a pointer or tag value.
 func _typeof(typ reflect.Type, result *_type) *_type {
+	metadata := __typeMetadata(typ)
+	if result == nil || (result.ptr == 0 && result.tag == "") {
+		return metadata
+	}
+	instance := *metadata
+	instance.ptr = result.ptr
+	instance.tag = result.tag
+	return &instance
+}
+
+// __typeMetadata loads or builds the immutable metadata for typ.
+func __typeMetadata(typ reflect.Type) *_type {
 	if typ == nil {
 		__panic()
 	}
-	if result == nil {
-		result = &_type{}
+	if cached, ok := __typeMetadataCache.Load(typ); ok {
+		return cached.(*_type)
 	}
+	created := __buildTypeMetadata(typ)
+	actual, _ := __typeMetadataCache.LoadOrStore(typ, created)
+	return actual.(*_type)
+}
+
+// __buildTypeMetadata builds the immutable portion of type information.
+func __buildTypeMetadata(typ reflect.Type) *_type {
+	if typ == nil {
+		__panic()
+	}
+	result := &_type{}
 
 	result.declaringReference = typ
 	result.reflectionReference = typ
@@ -593,8 +620,8 @@ func __ctor(value reflect.Value, args []any) reflect.Value {
 	vs := make([]reflect.Value, len(args)+1)
 	vs[0] = value
 	for i, arg := range args {
-		ts[i] = _typeof(reflect.TypeOf(arg), &_type{}) /* 获取参数类型集合 */
-		vs[i+1] = reflect.ValueOf(arg)                 /* 获取参数值集合*/
+		ts[i] = _typeof(reflect.TypeOf(arg), nil) /* 获取参数类型集合 */
+		vs[i+1] = reflect.ValueOf(arg)            /* 获取参数值集合*/
 	}
 	if ctor, o := _typeof(value.Type(), &_type{ptr: value.Pointer()}).GetConstructor(ts); o { /* 获取此参数签名的构造器 */
 		returns := ctor.RuntimeMethodHandle().Func.Call(vs) /* 调用方法 */
@@ -640,7 +667,7 @@ func TypeOf[T any]() Type {
 	if typ == nil {
 		typ = reflect.TypeOf(&obj).Elem()
 	}
-	return _typeof(typ, &_type{})
+	return _typeof(typ, nil)
 }
 
 /*

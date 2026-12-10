@@ -17,7 +17,7 @@
 core/                 # 提供在运行时检索类型信息和操纵对象的支持。
   ├── caching/        # 缓存规范与内存缓存实现
   ├── collection/     # 集合相关的接口与实现
-  │     ├── btree/     # 实验性树结构实现，不用于生产
+  │     ├── btree/     # 有序内存树；受控可用，尚非生产 GA
   │     └── generic/   # 通用集合数据结构
   ├── guid/           # 全局唯一识别码的生成工具（GUID, Snowflake）
   ├── IO/             # I/O 字节流抽象与文件监听
@@ -37,6 +37,52 @@ core/                 # 提供在运行时检索类型信息和操纵对象的�
 * 需要通过 `core.New` 或 `core.CreateInstance` 动态构造的类型必须提供构造函数。
 * 以 `Ctor` 为前缀的方法会被识别为构造函数。
 * 每个可动态构造的类型至少需要一个无参数的 `Ctor` 方法作为默认构造函数。
+
+### 安装
+
+```bash
+go get github.com/go-netcore/core@v1.0.3
+```
+
+### 快速开始
+
+```go
+package main
+
+import (
+    "fmt"
+
+    "github.com/go-netcore/core"
+)
+
+type Greeter struct {
+    _name string
+}
+
+func (t *Greeter) Ctor() {}
+
+func (t *Greeter) CtorName(name string) {
+    t._name = name
+}
+
+func (t *Greeter) Greeting() string {
+    return "hello, " + t._name
+}
+
+func main() {
+    greeter := core.New[*Greeter]("GO-NETCORE")
+    fmt.Println(greeter.Greeting())
+    fmt.Println(core.TypeOf[*Greeter]().FullName())
+}
+```
+
+### 模块边界
+
+`core` 只提供运行时基础能力和抽象，不负责应用宿主、HTTP 服务、URL 路由、配置文件加载或依赖注入容器实现。这些能力分别由 `hosting`、`http`、`routing`、`configuration` 和 `ginject` 等模块提供。
+
+### 生命周期与并发
+
+`MemoryCache`、`CancellationTokenSource` 等明确声明并发安全的类型可由多个 goroutine 使用。集合和树默认不提供并发写保护，可变实例必须由调用方同步。持有后台清理循环的缓存应在不再使用时调用 `Dispose`。
 
 ### 构造函数
 建议将 `Ctor` 系列方法的 receiver 定义为指针，以便初始化对象字段。示例：
@@ -159,7 +205,7 @@ ent.Invoke() // output: #1 #2
 ```
 
 ### 类型系统实现
-类型系统已迁移为纯 Go + `reflect` 实现，不再依赖 `asm_amd64.s` 或 Go runtime 私有内存布局；因此可在 amd64、arm64、386 等受 Go 支持的平台上构建。类型的哈希值由稳定的类型标识字符串经 MurmurHash 计算。
+类型系统为纯 Go + `reflect` 实现，可在 amd64、arm64、386 等受 Go 支持的平台上构建。类型的哈希值由稳定的类型标识字符串经 MurmurHash 计算。
 
 ### 子包参考文档
 * [core/caching](caching/README.md)

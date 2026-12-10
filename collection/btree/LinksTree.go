@@ -10,7 +10,7 @@ package btree
 //* Create by 18lii 2022-4-23
 //*
 //* Implementation of link type binary tree.
-//
+//*
 //***************************************************************************
 
 import "github.com/go-netcore/core/collection"
@@ -20,28 +20,28 @@ type linksTree[T collection.IComparer[T]] struct {
 	_count int
 }
 
-func (t *linksTree[T]) IsReadOnly() bool {
-	return false
-}
+func (t *linksTree[T]) IsReadOnly() bool { return false }
 
 func (t *linksTree[T]) Search(value T) []T {
-	return t.Resolve(t.GetContext(0, search, t.root), &node4links[T]{_value: ValueCollection[T]{value}}).Value()
+	node := t.linksResolver.Search(value)
+	if node == nil {
+		return nil
+	}
+	return append([]T(nil), node._value...)
 }
 
 func (t *linksTree[T]) Add(value T) {
-	node := &node4links[T]{_value: ValueCollection[T]{value}}
-	t.root = t.Resolve(t.GetContext(0, attach, t.root), node)
-	t._count++
+	if t.linksResolver.Add(value) {
+		t._count++
+	}
 }
 
 func (t *linksTree[T]) Remove(value T) bool {
-	result := t.Resolve(t.GetContext(0, detach, t.root), &node4links[T]{_value: ValueCollection[T]{value}})
-	if result != nil {
-		t.linksEngine.visitor.root = result
-		t._count--
-		return true
+	if !t.linksResolver.Remove(value) {
+		return false
 	}
-	return false
+	t._count--
+	return true
 }
 
 func (t *linksTree[T]) Clear() {
@@ -50,44 +50,48 @@ func (t *linksTree[T]) Clear() {
 }
 
 func (t *linksTree[T]) Max(node ILinksNode[T]) ILinksNode[T] {
-	if node.More() != nil {
-		return t.Max(node.More())
-	} else {
-		return node
+	if node == nil {
+		return nil
 	}
+	for node.More() != nil {
+		node = node.More()
+	}
+	return node
 }
 
 func (t *linksTree[T]) Min(node ILinksNode[T]) ILinksNode[T] {
-	if node.Less() != nil {
-		return t.Min(node.Less())
-	} else {
-		return node
+	if node == nil {
+		return nil
 	}
+	for node.Less() != nil {
+		node = node.Less()
+	}
+	return node
 }
 
-/* 前序 */
+// DLR is preorder traversal.
 func (t *linksTree[T]) DLR(node ILinksNode[T], action func(ILinksNode[T])) {
-	if node == nil {
+	if node == nil || action == nil {
 		return
 	}
 	action(node)
-	t.LRD(node.Less(), action)
-	t.LRD(node.More(), action)
+	t.DLR(node.Less(), action)
+	t.DLR(node.More(), action)
 }
 
-/* 中序 */
+// LDR is inorder traversal.
 func (t *linksTree[T]) LDR(node ILinksNode[T], action func(ILinksNode[T])) {
-	if node == nil {
+	if node == nil || action == nil {
 		return
 	}
-	t.LRD(node.Less(), action)
+	t.LDR(node.Less(), action)
 	action(node)
-	t.LRD(node.More(), action)
+	t.LDR(node.More(), action)
 }
 
-/* 后序 */
+// LRD is postorder traversal.
 func (t *linksTree[T]) LRD(node ILinksNode[T], action func(ILinksNode[T])) {
-	if node == nil {
+	if node == nil || action == nil {
 		return
 	}
 	t.LRD(node.Less(), action)
@@ -95,49 +99,29 @@ func (t *linksTree[T]) LRD(node ILinksNode[T], action func(ILinksNode[T])) {
 	action(node)
 }
 
-/* 层序 */
+// BFS is breadth-first traversal.
 func (t *linksTree[T]) BFS(node ILinksNode[T], action func(ILinksNode[T])) {
-	n_ch := make(chan ILinksNode[T], t._count)
-	i_ch := make(chan ILinksNode[T], t._count)
-	n_ch <- node
-	var y T
-	temp := []T{}
-	c := 0
-	for {
-		select {
-		case n := <-n_ch:
-			action(n)
-			c++
-			if n == nil {
-				temp = append(temp, y)
-			} else {
-				temp = append(temp, n.Value()[0])
-			}
-
-			i_ch <- n
-			// if n != nil {
-			// 	if n.Less() == nil && n.Then() == nil { continue }
-			// 	i_ch <- n.Less()
-			// 	i_ch <- n.Then()
-			// }
-		case i := <-i_ch:
-			if i != nil {
-				if t.root.get4layer() > 1 {
-					n_ch <- i.Less()
-					n_ch <- i.More()
-				}
-				// if i.Less() == nil && i.Then() == nil { continue }
-				// n_ch <- i.Less()
-				// n_ch <- i.Then()
-			}
-		default:
-			return
+	if node == nil || action == nil {
+		return
+	}
+	queue := []ILinksNode[T]{node}
+	for offset := 0; offset < len(queue); offset++ {
+		current := queue[offset]
+		if current == nil {
+			continue
+		}
+		action(current)
+		if less := current.Less(); less != nil {
+			queue = append(queue, less)
+		}
+		if more := current.More(); more != nil {
+			queue = append(queue, more)
 		}
 	}
 }
 
 func (t *linksTree[T]) Contains(value T) bool {
-	return t.Resolve(t.GetContext(0, search, t.root), &node4links[T]{_value: ValueCollection[T]{value}}) != nil
+	return t.linksResolver.Search(value) != nil
 }
 
 func (t *linksTree[T]) Count() int { return t._count }
@@ -149,7 +133,58 @@ func (t *linksTree[T]) GetEnumerator() collection.IEnumerator[ValueCollection[T]
 }
 
 func (t *linksTree[T]) ToLinks() ILinksNode[T] {
+	if t.root == nil {
+		return nil
+	}
 	return t.root
 }
-func (t *linksTree[T]) ToList() collection.List[ValueCollection[T]] { return nil }
-func (t *linksTree[T]) ToArray() []ValueCollection[T]               { return nil }
+
+func (t *linksTree[T]) ToList() collection.List[ValueCollection[T]] {
+	list := collection.List[ValueCollection[T]]{}
+	list.CtorArray(t.ToArray())
+	return list
+}
+
+func (t *linksTree[T]) ToArray() []ValueCollection[T] {
+	result := make([]ValueCollection[T], countLinksNodes(t.root))
+	flatValues := make([]T, t._count)
+	nodeIndex := 0
+	valueOffset := 0
+	fillLinksValuesInOrder(t.root, result, flatValues, &nodeIndex, &valueOffset)
+	return result
+}
+
+func (t *linksTree[T]) ToValues() []T {
+	values := make([]T, 0, t._count)
+	appendLinksValuesInOrder(t.root, &values)
+	return values
+}
+
+func countLinksNodes[T collection.IComparer[T]](node *node4links[T]) int {
+	if node == nil {
+		return 0
+	}
+	return 1 + countLinksNodes(node._less) + countLinksNodes(node._then)
+}
+
+func fillLinksValuesInOrder[T collection.IComparer[T]](node *node4links[T], result []ValueCollection[T], flatValues []T, nodeIndex *int, valueOffset *int) {
+	if node == nil {
+		return
+	}
+	fillLinksValuesInOrder(node._less, result, flatValues, nodeIndex, valueOffset)
+	start := *valueOffset
+	end := start + copy(flatValues[start:], node._value)
+	result[*nodeIndex] = flatValues[start:end:end]
+	*nodeIndex = *nodeIndex + 1
+	*valueOffset = end
+	fillLinksValuesInOrder(node._then, result, flatValues, nodeIndex, valueOffset)
+}
+
+func appendLinksValuesInOrder[T collection.IComparer[T]](node *node4links[T], result *[]T) {
+	if node == nil {
+		return
+	}
+	appendLinksValuesInOrder(node._less, result)
+	*result = append(*result, node._value...)
+	appendLinksValuesInOrder(node._then, result)
+}

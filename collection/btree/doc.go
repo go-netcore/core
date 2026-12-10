@@ -2,18 +2,32 @@
 // source code is governed by Apache-style license that can
 // be found in the LICENSE file.
 
-// Package bint provides the implementation of binary tree.
+// Package btree provides ordered in-memory binary trees.
 //
-// An object-oriented implementation of a binary tree, designed solely
-// for learning, communication, and experimentation purposes. The package is
-// experimental and is not part of the production-ready core surface; several
-// tree-level helpers still have incomplete behavior.
+// # Status
+//
+// The AVL-backed LinksTree and the read-only SliceTree are available for
+// controlled use. They support duplicate values, ordered traversals, lookup,
+// conversion, randomized differential tests, and 100K-scale layout tests.
+// The package is not yet declared production GA: it has no range-query API,
+// no built-in synchronization, and its mutable LinksTree requires external
+// coordination when shared by goroutines.
+//
+// Traversal callbacks and the LinksTree enumerator expose borrowed node value
+// views. Callers must not mutate or retain those views after the callback or
+// iteration completes. Search, ToArray, ToValues, and SliceTree enumeration
+// return copies. SliceTree is a read-only snapshot and can be read concurrently
+// only when callbacks do not mutate borrowed views.
+//
+// GetSliceTree rebuilds the snapshot on every call. When only a flat ordered
+// result is required, prefer ToValues over ToArray to avoid the complete sparse
+// array allocation.
 //
 // # Guide
 //
-// https://guide.go-netcore.net/bint
+// https://guide.go-netcore.net/btree
 //
-// https://doc.go-netcore.net/core/collection/bint
+// https://doc.go-netcore.net/core/collection/btree
 package btree
 
 // @ Create by 18lii 2022-4-23

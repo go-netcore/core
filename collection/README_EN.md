@@ -17,7 +17,16 @@
 * `List[T]`: default slice-backed `IList[T]` implementation with insertion, removal, filtering, sorting, and set operations.
 * `ReadonlyCollection[T]`: read-only view. `List.AsReadOnly()` copies elements so external mutation cannot change the list.
 
-`List[T]` prioritizes a uniform collection API over raw slice performance. Benchmark hot paths before choosing it over a native slice. `collection/btree` is experimental and must not be used as a production dependency.
+`List[T]` prioritizes a uniform collection API over raw slice performance. Benchmark hot paths before choosing it over a native slice.
+
+### btree availability
+
+`collection/btree` is available for **controlled use**, but is not yet declared production GA. The AVL-backed `LinksTree` and read-only `SliceTree` pass randomized differential, 100K layout, race, and full regression tests. They can be used for internal components or ordered in-memory indexes in controlled production.
+
+- `LinksTree` has no built-in synchronization. Callers must coordinate shared reads and writes.
+- Traversal callbacks and the `LinksTree` enumerator expose borrowed value views. Do not mutate or retain them beyond the callback or iteration. `Search`, `ToArray`, and `ToValues` return copies.
+- There is no range-query API. Each `GetSliceTree` call rebuilds the snapshot.
+- Prefer `ToValues` when only a flat ordered result is needed, avoiding the complete sparse-array allocation of `ToArray`.
 
 ## Custom comparer
 
