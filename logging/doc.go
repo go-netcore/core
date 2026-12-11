@@ -6,6 +6,8 @@
 //
 // The package implements a GO-NETCORE style simple logger.
 //
+// IsEnabled, Log, LogPrefixedf, and LogRecord panic when given an unknown level.
+//
 // # Output format:
 //
 // yyyy-MM-dd hh:mm:ss [{log_level}] -> {your_log_text}
@@ -33,6 +35,12 @@
 //
 //	// format: 2022-04-01 09:37:06 [ERROR] -> some_path/SomeObject - this is the log for test 0
 //	logger.LogCore(core.TypeOf[SomeObject], INFORMATION, "%s %s %d", "this", "is the log for test", 6)
+//
+//	// format: 2022-04-01 09:37:06 [INFO] -> service/cache - hit=1
+//	logger.LogPrefixedf(INFORMATION, "service/cache", "hit=%d", 1)
+//
+//	// format: 2022-04-01 09:37:06 [INFO] -> service/cache - raw=100%
+//	logger.LogRecord(INFORMATION, "service/cache", []byte("raw=100%"))
 //
 // # Core Object
 //

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -68,6 +69,7 @@ const (
 	__time                    = "2006-01-02 15:04:05"
 	__enter                   = "\n"
 	constantDefaultBufferSize = 32 * 1024
+	constantFormatCacheSize   = 256
 )
 
 // Logger is the default log component. Ctor is optional: the first log call
@@ -84,6 +86,10 @@ type Logger struct {
 	_writeLocker sync.Mutex
 	_errorLocker sync.Mutex
 	_lastError   error
+
+	_formatCache     sync.Map
+	_formatCacheMu   sync.Mutex
+	_formatCacheSize int
 }
 
 func (t *Logger) Ctor() {
@@ -138,19 +144,28 @@ func (t *Logger) ensureConfigured() {
 	})
 }
 
-// IsEnabled represents whether the specified level of logging has been enabled.
-func (t *Logger) IsEnabled(level LogLevel) bool {
+func (t *Logger) isLevelEnabled(level LogLevel) bool {
 	t.ensureConfigured()
-	if enabled, ok := t._levels[level]; ok {
-		return enabled
+	enabled, ok := t._levels[level]
+	if !ok {
+		panic("wrong log level")
 	}
-	panic("wrong log level")
+	return enabled
+}
+
+// IsEnabled represents whether the specified level of logging has been enabled.
+// Unknown levels panic, matching Log, LogPrefixedf, and LogRecord.
+func (t *Logger) IsEnabled(level LogLevel) bool {
+	return t.isLevelEnabled(level)
 }
 
 // Log outputs the log of specified level by specified format.
 func (t *Logger) Log(level LogLevel, format string, args ...any) {
-	t.ensureConfigured()
-	if enabled, ok := t._levels[level]; !ok || !enabled {
+	if !t.isLevelEnabled(level) {
+		return
+	}
+	if len(args) == 0 && t.isPlainFormat(format) {
+		t.write(level, format)
 		return
 	}
 	t.write(level, fmt.Sprintf(format, args...))
@@ -164,7 +179,14 @@ func (t *Logger) write(level LogLevel, message string) {
 		t._pool.Put(bufferPointer)
 	}()
 
-	buffer = append(buffer, time.Now().Format(__time)...)
+	buffer = t.appendHeader(buffer, level)
+	buffer = append(buffer, message...)
+	buffer = append(buffer, __enter...)
+	t.writeBytes(buffer)
+}
+
+func (t *Logger) appendHeader(buffer []byte, level LogLevel) []byte {
+	buffer = time.Now().AppendFormat(buffer, __time)
 	if color, ok := t._color[level]; ok && t._enableColor {
 		buffer = fmt.Appendf(buffer, __level, 0x1b, color, level, 0x1b)
 	} else {
@@ -174,6 +196,40 @@ func (t *Logger) write(level LogLevel, message string) {
 		buffer = append(buffer, ']')
 		buffer = append(buffer, ' ')
 	}
+	return buffer
+}
+
+func (t *Logger) writePrefixed(level LogLevel, prefix, format string, args ...any) {
+	bufferPointer := t._pool.Get().(*[]byte)
+	buffer := (*bufferPointer)[:0]
+	defer func() {
+		*bufferPointer = buffer[:0]
+		t._pool.Put(bufferPointer)
+	}()
+
+	buffer = t.appendHeader(buffer, level)
+	if prefix != "" {
+		buffer = append(buffer, prefix...)
+		buffer = append(buffer, " - "...)
+	}
+	buffer = fmt.Appendf(buffer, format, args...)
+	buffer = append(buffer, __enter...)
+	t.writeBytes(buffer)
+}
+
+func (t *Logger) writePrefixedMessage(level LogLevel, prefix, message string) {
+	bufferPointer := t._pool.Get().(*[]byte)
+	buffer := (*bufferPointer)[:0]
+	defer func() {
+		*bufferPointer = buffer[:0]
+		t._pool.Put(bufferPointer)
+	}()
+
+	buffer = t.appendHeader(buffer, level)
+	if prefix != "" {
+		buffer = append(buffer, prefix...)
+		buffer = append(buffer, " - "...)
+	}
 	buffer = append(buffer, message...)
 	buffer = append(buffer, __enter...)
 	t.writeBytes(buffer)
@@ -181,8 +237,8 @@ func (t *Logger) write(level LogLevel, message string) {
 
 func (t *Logger) writeBytes(buffer []byte) {
 	t._writeLocker.Lock()
+	defer t._writeLocker.Unlock()
 	err := writeAll(t._writer, buffer)
-	t._writeLocker.Unlock()
 	t._errorLocker.Lock()
 	t._lastError = err
 	t._errorLocker.Unlock()
@@ -237,21 +293,61 @@ func (t *Logger) LogCore(typ core.Type, level LogLevel, format string, args ...a
 		t.Log(level, format, args...)
 		return
 	}
-	t.Log(level, "%s - %s", typ.FullName(), fmt.Sprintf(format, args...))
+
+	t.LogPrefixedf(level, typ.FullName(), format, args...)
 }
 
-func (t *Logger) appendInt(buf []byte, num, width int) []byte {
-	var b [20]byte
-	i := len(b)
-	for num >= 10 || width > 1 {
-		width--
-		i--
-		b[i] = byte(num%10) + '0'
-		num /= 10
+// LogPrefixedf formats the message once and writes prefix followed by " - "
+// before it. An empty prefix omits both the prefix and separator.
+func (t *Logger) LogPrefixedf(level LogLevel, prefix, format string, args ...any) {
+	if !t.isLevelEnabled(level) {
+		return
 	}
-	i--
-	b[i] = byte(num) + '0'
-	return append(buf, b[i:]...)
+	if len(args) == 0 && t.isPlainFormat(format) {
+		t.writePrefixedMessage(level, prefix, format)
+		return
+	}
+	t.writePrefixed(level, prefix, format, args...)
+}
+
+func (t *Logger) isPlainFormat(format string) bool {
+	if plain, ok := t._formatCache.Load(format); ok {
+		return plain.(bool)
+	}
+
+	plain := !strings.Contains(format, "%")
+	t._formatCacheMu.Lock()
+	if t._formatCacheSize < constantFormatCacheSize {
+		if _, loaded := t._formatCache.LoadOrStore(format, plain); !loaded {
+			t._formatCacheSize++
+		}
+	}
+	t._formatCacheMu.Unlock()
+	return plain
+}
+
+// LogRecord writes a preformatted message to the pooled record buffer. It
+// copies message before returning, so the caller may reuse the slice.
+func (t *Logger) LogRecord(level LogLevel, prefix string, message []byte) {
+	if !t.isLevelEnabled(level) {
+		return
+	}
+
+	bufferPointer := t._pool.Get().(*[]byte)
+	buffer := (*bufferPointer)[:0]
+	defer func() {
+		*bufferPointer = buffer[:0]
+		t._pool.Put(bufferPointer)
+	}()
+
+	buffer = t.appendHeader(buffer, level)
+	if prefix != "" {
+		buffer = append(buffer, prefix...)
+		buffer = append(buffer, " - "...)
+	}
+	buffer = append(buffer, message...)
+	buffer = append(buffer, __enter...)
+	t.writeBytes(buffer)
 }
 
 const framework LogLevel = "GO-NETCORE"

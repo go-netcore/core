@@ -37,6 +37,9 @@ func (t *Options) LogLevel() LogLevel { return level(t._level) }
 
 func (t *Options) IsEnableColor() bool { return t._enableColor }
 
+// Writer returns the destination writer configured for this Options value.
+func (t *Options) Writer() io.Writer { return t._writer }
+
 // SetLevel sets a level of log output.
 func (t *Options) SetLevel(level LogLevel) {
 	if v, ok := __log_level[level]; ok {

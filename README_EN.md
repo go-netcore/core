@@ -34,7 +34,7 @@ core/                 # provides support for retrieving type information and man
 ### Install
 
 ```bash
-go get github.com/go-netcore/core@v1.0.3
+go get github.com/go-netcore/core@v1.0.4
 ```
 
 ### Quick start

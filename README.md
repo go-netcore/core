@@ -41,7 +41,7 @@ core/                 # 提供在运行时检索类型信息和操纵对象的�
 ### 安装
 
 ```bash
-go get github.com/go-netcore/core@v1.0.3
+go get github.com/go-netcore/core@v1.0.4
 ```
 
 ### 快速开始
