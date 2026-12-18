@@ -20,12 +20,12 @@ func TestFileWatcherObservesMissingFileAndChanges(t *testing.T) {
 	if _, err := watcher.Watch(path); err != nil {
 		t.Fatalf("Watch(missing file) error = %v", err)
 	}
-	changes := make(chan struct{}, 4)
+	changes := make(chan bool, 4)
 	token, err := watcher.Watch(filepath.Join(t.TempDir(), "other.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	token.RegisterChangeCallback(func([]any) { changes <- struct{}{} })
+	token.RegisterChangeCallback(func([]any) { changes <- token.HasChange() })
 	watcher.Start(10 * time.Millisecond)
 	defer watcher.Stop()
 
@@ -45,12 +45,13 @@ func TestFileWatcherObservesMissingFileAndChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	target.RegisterChangeCallback(func([]any) { changes <- struct{}{} })
+	target.RegisterChangeCallback(func([]any) { changes <- target.HasChange() })
 	write(`{"value":"one"}`, time.Second)
-	waitForWatcherSignal(t, changes)
+	if !waitForWatcherSignal(t, changes) {
+		t.Fatal("HasChange() = false after the file was created")
+	}
 	write(`{"value":"two"}`, 2*time.Second)
-	waitForWatcherSignal(t, changes)
-	if !target.HasChange() {
+	if !waitForWatcherSignal(t, changes) {
 		t.Fatal("HasChange() = false after the file changed")
 	}
 }
@@ -84,9 +85,9 @@ func TestFileWatcherRecoversCallbackPanic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	changes := make(chan struct{}, 2)
+	changes := make(chan bool, 2)
 	token.RegisterChangeCallback(func([]any) { panic("callback failure") })
-	token.RegisterChangeCallback(func([]any) { changes <- struct{}{} })
+	token.RegisterChangeCallback(func([]any) { changes <- token.HasChange() })
 	watcher.Start(10 * time.Millisecond)
 	defer watcher.Stop()
 
@@ -97,8 +98,7 @@ func TestFileWatcherRecoversCallbackPanic(t *testing.T) {
 	if err := os.Chtimes(path, modification, modification); err != nil {
 		t.Fatal(err)
 	}
-	waitForWatcherSignal(t, changes)
-	if token.HasChange() != true {
+	if !waitForWatcherSignal(t, changes) {
 		t.Fatal("callback panic prevented change-token state update")
 	}
 }
@@ -123,11 +123,13 @@ func TestFileWatcherUnwatchRemovesRegistration(t *testing.T) {
 	}
 }
 
-func waitForWatcherSignal(t *testing.T, changes <-chan struct{}) {
+func waitForWatcherSignal(t *testing.T, changes <-chan bool) bool {
 	t.Helper()
 	select {
-	case <-changes:
+	case changed := <-changes:
+		return changed
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for file change")
 	}
+	return false
 }
