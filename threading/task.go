@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package threading
@@ -249,7 +249,7 @@ func addTaskAnyCompletionHook[TResult any](task TaskAny[TResult], hook func()) {
 
 type task struct {
 	_id         uint64
-	_thread     *thread
+	_action     func(...any)
 	_context    *context
 	_handle     *event
 	_started    atomic.Bool
@@ -263,10 +263,10 @@ type task struct {
 	_completion completionHooks
 }
 
-func (T *task) Ctor(thread *thread, ctx *context) {
+func (T *task) Ctor(action func(...any), ctx *context) {
 	T._id = guid.NewSnowFlake(1, 1).ToUint64()
 	T._handle = &event{_mode: Manual}
-	T._thread = thread
+	T._action = action
 	T._context = ctx
 	T._started.Store(false)
 	T._completed.Store(false)
@@ -330,7 +330,7 @@ func (T *task) Start(cancellationToken *CancellationToken, states ...any) {
 
 func (T *task) ContinueWith(continued func(...any), states ...any) Task {
 	t := &task{}
-	t.Ctor(global.get(func(states ...any) { continued(states...) }), &context{})
+	t.Ctor(func(states ...any) { continued(states...) }, &context{})
 	source := CreateLinkedTokenSource(T._token)
 	t._token = source.Token()
 	addTaskCompletionHook(T, func() {
@@ -477,33 +477,37 @@ func (T *task) lifetime() *CancellationToken {
 
 func run(t *task, ct *CancellationToken, states ...any) {
 	t._state.Store(int32(TaskRunning))
-	if t._token == nil {
-		if ct == nil {
-			source := &CancellationTokenSource{}
-			source.Ctor()
-			t._token = source.Token()
-		} else {
-			t._token = ct
-		}
+	if t._token == nil && ct != nil {
+		t._token = ct
 	}
 	cancel := t._token
-	if cancel.IsCancel() {
+	if cancel != nil && cancel.IsCancel() {
 		t.cancelInline()
 		return
 	}
-	if t._thread == nil {
+
+	executor := global.get(t._action)
+	if executor == nil {
 		t.failInline(errors.New("task executor is nil"))
 		return
 	}
-	if !t._thread.startWorkWithCompletion(t.dispatchWork(), t.capturePanic, func(completed bool) {
+
+	if cancel != nil && cancel.IsCancel() {
+		global.abandon(executor)
+		t.cancelInline()
+		return
+	}
+
+	if !executor.startWorkWithCompletion(t.dispatchWork(), t.capturePanic, func(completed bool) {
 		t.completeDispatch(cancel, completed)
 	}, states...) {
+		global.abandon(executor)
 		t.failInline(errors.New("task failed to execute"))
 	}
 }
 
 func (T *task) completeDispatch(cancel *CancellationToken, completed bool) {
-	if cancel.IsCancel() {
+	if cancel != nil && cancel.IsCancel() {
 		if err := T.Error(); err != nil {
 			T.failInline(err)
 		} else {
@@ -523,12 +527,11 @@ func (T *task) completeDispatch(cancel *CancellationToken, completed bool) {
 }
 
 func (T *task) dispatchWork() func(...any) {
-	action := T._thread._task
 	return func(states ...any) {
 		if T._token != nil && T._token.IsCancel() {
 			return
 		}
-		action(states...)
+		T._action(states...)
 	}
 }
 
@@ -549,7 +552,7 @@ func (T *task) capturePanic(err error) {
 // The parameter 'cancellationToken' can be nil.
 func RunTask(action func(states ...any), cancellationToken *CancellationToken, states ...any) Task {
 	t := &task{}
-	t.Ctor(global.get(action), &context{})
+	t.Ctor(action, &context{})
 	t.Start(cancellationToken, states...)
 	return t
 }
@@ -569,7 +572,7 @@ func RunTaskWithError(action func(states ...any) error, cancellationToken *Cance
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA1[T any](action func(T), cancellationToken *CancellationToken, p T) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T)) }, &context{})
 	t.Start(cancellationToken, p)
 	return t
 }
@@ -580,7 +583,7 @@ func RunTaskA1[T any](action func(T), cancellationToken *CancellationToken, p T)
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA2[T1, T2 any](action func(T1, T2), cancellationToken *CancellationToken, p1 T1, p2 T2) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2)) }, &context{})
 	t.Start(cancellationToken, p1, p2)
 	return t
 }
@@ -591,7 +594,7 @@ func RunTaskA2[T1, T2 any](action func(T1, T2), cancellationToken *CancellationT
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA3[T1, T2, T3 any](action func(T1, T2, T3), cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3)) }, &context{})
 	t.Start(cancellationToken, p1, p2, p3)
 	return t
 }
@@ -602,7 +605,7 @@ func RunTaskA3[T1, T2, T3 any](action func(T1, T2, T3), cancellationToken *Cance
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA4[T1, T2, T3, T4 any](action func(T1, T2, T3, T4), cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4)) }, &context{})
 	t.Start(cancellationToken, p1, p2, p3, p4)
 	return t
 }
@@ -613,7 +616,7 @@ func RunTaskA4[T1, T2, T3, T4 any](action func(T1, T2, T3, T4), cancellationToke
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA5[T1, T2, T3, T4, T5 any](action func(T1, T2, T3, T4, T5), cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5)) }, &context{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5)
 	return t
 }
@@ -624,7 +627,7 @@ func RunTaskA5[T1, T2, T3, T4, T5 any](action func(T1, T2, T3, T4, T5), cancella
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA6[T1, T2, T3, T4, T5, T6 any](action func(T1, T2, T3, T4, T5, T6), cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6)) }, &context{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6)
 	return t
 }
@@ -635,7 +638,7 @@ func RunTaskA6[T1, T2, T3, T4, T5, T6 any](action func(T1, T2, T3, T4, T5, T6), 
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA7[T1, T2, T3, T4, T5, T6, T7 any](action func(T1, T2, T3, T4, T5, T6, T7), cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6, p7 T7) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7)) }, &context{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6, p7)
 	return t
 }
@@ -646,9 +649,9 @@ func RunTaskA7[T1, T2, T3, T4, T5, T6, T7 any](action func(T1, T2, T3, T4, T5, T
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA8[T1, T2, T3, T4, T5, T6, T7, T8 any](action func(T1, T2, T3, T4, T5, T6, T7, T8), cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6, p7 T7, p8 T8) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
-	}), &context{})
+	}, &context{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6, p7, p8)
 	return t
 }
@@ -659,9 +662,9 @@ func RunTaskA8[T1, T2, T3, T4, T5, T6, T7, T8 any](action func(T1, T2, T3, T4, T
 // The parameter 'cancellationToken' can be nil.
 func RunTaskA9[T1, T2, T3, T4, T5, T6, T7, T8, T9 any](action func(T1, T2, T3, T4, T5, T6, T7, T8, T9), cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6, p7 T7, p8 T8, p9 T9) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8), a[8].(T9))
-	}), &context{})
+	}, &context{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6, p7, p8, p9)
 	return t
 }
@@ -671,7 +674,7 @@ func RunTaskA9[T1, T2, T3, T4, T5, T6, T7, T8, T9 any](action func(T1, T2, T3, T
 // the Start method.
 func NewTask(action func(states ...any)) Task {
 	t := &task{}
-	t.Ctor(global.get(action), &context{})
+	t.Ctor(action, &context{})
 	return t
 }
 
@@ -679,12 +682,12 @@ func NewTask(action func(states ...any)) Task {
 // canceled without writing an internal panic to stderr.
 func NewTaskWithError(action func(states ...any) error) Task {
 	t := &task{}
-	t.Ctor(global.get(func(states ...any) {
+	t.Ctor(func(states ...any) {
 		if err := action(states...); err != nil {
 			t.setError(err)
 			panic(err)
 		}
-	}), &context{catch: func(error) {}})
+	}, &context{catch: func(error) {}})
 	return t
 }
 
@@ -693,7 +696,7 @@ func NewTaskWithError(action func(states ...any) error) Task {
 // the Start method.
 func NewTaskA1[T any](action func(p T)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T)) }, &context{})
 	return t
 }
 
@@ -702,7 +705,7 @@ func NewTaskA1[T any](action func(p T)) Task {
 // the Start method.
 func NewTaskA2[T1, T2 any](action func(T1, T2)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2)) }, &context{})
 	return t
 }
 
@@ -711,7 +714,7 @@ func NewTaskA2[T1, T2 any](action func(T1, T2)) Task {
 // the Start method.
 func NewTaskA3[T1, T2, T3 any](action func(T1, T2, T3)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3)) }, &context{})
 	return t
 }
 
@@ -720,7 +723,7 @@ func NewTaskA3[T1, T2, T3 any](action func(T1, T2, T3)) Task {
 // the Start method.
 func NewTaskA4[T1, T2, T3, T4 any](action func(T1, T2, T3, T4)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4)) }, &context{})
 	return t
 }
 
@@ -729,7 +732,7 @@ func NewTaskA4[T1, T2, T3, T4 any](action func(T1, T2, T3, T4)) Task {
 // the Start method.
 func NewTaskA5[T1, T2, T3, T4, T5 any](action func(T1, T2, T3, T4, T5)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5)) }, &context{})
 	return t
 }
 
@@ -738,7 +741,7 @@ func NewTaskA5[T1, T2, T3, T4, T5 any](action func(T1, T2, T3, T4, T5)) Task {
 // the Start method.
 func NewTaskA6[T1, T2, T3, T4, T5, T6 any](action func(T1, T2, T3, T4, T5, T6)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6)) }, &context{})
 	return t
 }
 
@@ -747,7 +750,7 @@ func NewTaskA6[T1, T2, T3, T4, T5, T6 any](action func(T1, T2, T3, T4, T5, T6)) 
 // the Start method.
 func NewTaskA7[T1, T2, T3, T4, T5, T6, T7 any](action func(T1, T2, T3, T4, T5, T6, T7)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7)) }), &context{})
+	t.Ctor(func(a ...any) { action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7)) }, &context{})
 	return t
 }
 
@@ -756,9 +759,9 @@ func NewTaskA7[T1, T2, T3, T4, T5, T6, T7 any](action func(T1, T2, T3, T4, T5, T
 // the Start method.
 func NewTaskA8[T1, T2, T3, T4, T5, T6, T7, T8 any](action func(T1, T2, T3, T4, T5, T6, T7, T8)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
-	}), &context{})
+	}, &context{})
 	return t
 }
 
@@ -767,9 +770,9 @@ func NewTaskA8[T1, T2, T3, T4, T5, T6, T7, T8 any](action func(T1, T2, T3, T4, T
 // the Start method.
 func NewTaskA9[T1, T2, T3, T4, T5, T6, T7, T8, T9 any](action func(T1, T2, T3, T4, T5, T6, T7, T8, T9)) Task {
 	t := &task{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		action(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8), a[8].(T9))
-	}), &context{})
+	}, &context{})
 	return t
 }
 
@@ -1070,7 +1073,7 @@ type contextResult[TResult any] struct {
 
 type taskAny[TResult any] struct {
 	_id         uint64
-	_thread     *thread
+	_action     func(...any)
 	_context    *contextResult[TResult]
 	_wait       *event
 	_rch        chan TResult
@@ -1086,12 +1089,12 @@ type taskAny[TResult any] struct {
 	_completion completionHooks
 }
 
-func (T *taskAny[TResult]) Ctor(thread *thread, ctx *contextResult[TResult]) {
+func (T *taskAny[TResult]) Ctor(action func(...any), ctx *contextResult[TResult]) {
 	T._id = guid.NewSnowFlake(1, 1).ToUint64()
 	T._wait = &event{_mode: Manual}
 	T._rch = make(chan TResult, 1)
 	T._context = ctx
-	T._thread = thread
+	T._action = action
 	T._completed.Store(false)
 	T._canceled.Store(false)
 	T._state.Store(int32(TaskCreated))
@@ -1191,10 +1194,10 @@ func (T *taskAny[TResult]) Start(cancellationToken *CancellationToken, states ..
 // ContinueWith 任务延续方法，实现接口Task
 func (T *taskAny[TResult]) ContinueWith(continued func(...any), states ...any) Task {
 	t := &taskAny[TResult]{} /* 创建任务实例 */
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		continued(a...)
 		t._rch <- T._result
-	}), T._context)
+	}, T._context)
 	source := CreateLinkedTokenSource(T._token)
 	t._token = source.Token()
 	addTaskAnyCompletionHook[TResult](T, func() {
@@ -1214,10 +1217,10 @@ func (T *taskAny[TResult]) Finally(continued func(states ...any), states ...any)
 }
 func (T *taskAny[TResult]) ContinueWithA2(continued func(TResult, ...any), states ...any) Task {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		continued(T._result, a...)
 		t._rch <- T._result
-	}), T._context)
+	}, T._context)
 	source := CreateLinkedTokenSource(T._token)
 	t._token = source.Token()
 	addTaskAnyCompletionHook[TResult](T, func() {
@@ -1233,9 +1236,9 @@ func (T *taskAny[TResult]) ContinueWithA2(continued func(TResult, ...any), state
 
 func (T *taskAny[TResult]) ContinueWithF21(continued func(TResult, ...any) TResult, states ...any) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		t._rch <- continued(T._result, a...)
-	}), T._context)
+	}, T._context)
 	source := CreateLinkedTokenSource(T._token)
 	t._token = source.Token()
 	addTaskAnyCompletionHook[TResult](T, func() {
@@ -1251,9 +1254,9 @@ func (T *taskAny[TResult]) ContinueWithF21(continued func(TResult, ...any) TResu
 
 func (T *taskAny[TResult]) ContinueWithAny(continued func(TResult, ...any) any, states ...any) TaskAny[any] {
 	t := &taskAny[any]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		t._rch <- continued(T._result, a...)
-	}), &contextResult[any]{context: T._context.clone()})
+	}, &contextResult[any]{context: T._context.clone()})
 	source := CreateLinkedTokenSource(T._token)
 	t._token = source.Token()
 	addTaskAnyCompletionHook[TResult](T, func() {
@@ -1293,28 +1296,32 @@ func (T *taskAny[TResult]) addCompletionHook(hook func()) {
 
 func runAny[TResult any](t *taskAny[TResult], cancellationToken *CancellationToken, states ...any) {
 	t._state.Store(int32(TaskRunning))
-	if t._token == nil {
-		if cancellationToken == nil {
-			source := &CancellationTokenSource{}
-			source.Ctor()
-			t._token = source.Token()
-		} else {
-			t._token = cancellationToken
-		}
+	if t._token == nil && cancellationToken != nil {
+		t._token = cancellationToken
 	}
 	cancel := t._token
-	if cancel.IsCancel() {
+	if cancel != nil && cancel.IsCancel() {
 		t.cancelInline()
 		return
 	}
-	if t._thread == nil {
+
+	executor := global.get(t._action)
+	if executor == nil {
 		t.failInline(errors.New("task executor is nil"))
 		return
 	}
+
+	if cancel != nil && cancel.IsCancel() {
+		global.abandon(executor)
+		t.cancelInline()
+		return
+	}
+
 	states = append(states, t)
-	if !t._thread.startWorkWithCompletion(t.dispatchWork(), t.capturePanic, func(completed bool) {
+	if !executor.startWorkWithCompletion(t.dispatchWork(), t.capturePanic, func(completed bool) {
 		t.completeDispatch(cancel, completed)
 	}, states...) {
+		global.abandon(executor)
 		t.failInline(errors.New("task failed to execute"))
 	}
 }
@@ -1322,7 +1329,7 @@ func runAny[TResult any](t *taskAny[TResult], cancellationToken *CancellationTok
 func (T *taskAny[TResult]) completeDispatch(cancel *CancellationToken, completed bool) {
 	if completed {
 		result := <-T._rch
-		if cancel.IsCancel() {
+		if cancel != nil && cancel.IsCancel() {
 			T.cancelInline()
 		} else {
 			T.completeInline(result)
@@ -1337,14 +1344,13 @@ func (T *taskAny[TResult]) completeDispatch(cancel *CancellationToken, completed
 }
 
 func (T *taskAny[TResult]) dispatchWork() func(...any) {
-	action := T._thread._task
 	return func(states ...any) {
 		if T._token != nil && T._token.IsCancel() {
 			var zero TResult
 			T._rch <- zero
 			return
 		}
-		action(states...)
+		T._action(states...)
 	}
 }
 
@@ -1363,9 +1369,9 @@ func (T *taskAny[TResult]) capturePanic(err error) {
 // any parameters and return value of TResult.
 func RunTaskAny[TResult any](fn func(...any) TResult, cancellationToken *CancellationToken, states ...any) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		a[len(a)-1].(*taskAny[TResult])._rch <- fn(a[:len(a)-1]...)
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, states...)
 	return t
 }
@@ -1374,9 +1380,9 @@ func RunTaskAny[TResult any](fn func(...any) TResult, cancellationToken *Cancell
 // 1 parameter and return value of TResult.
 func RunTaskF11[TResult any, T1 any](fn core.F11[T1, TResult], cancellationToken *CancellationToken, p T1) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, p)
 	return t
 }
@@ -1385,9 +1391,9 @@ func RunTaskF11[TResult any, T1 any](fn core.F11[T1, TResult], cancellationToken
 // 2 parameters and return value of TResult.
 func RunTaskF21[TResult any, T1, T2 any](fn core.F21[T1, T2, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[2].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2)
 	return t
 }
@@ -1396,9 +1402,9 @@ func RunTaskF21[TResult any, T1, T2 any](fn core.F21[T1, T2, TResult], cancellat
 // 3 parameters and return value of TResult.
 func RunTaskF31[TResult any, T1, T2, T3 any](fn core.F31[T1, T2, T3, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[3].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3)
 	return t
 }
@@ -1407,9 +1413,9 @@ func RunTaskF31[TResult any, T1, T2, T3 any](fn core.F31[T1, T2, T3, TResult], c
 // 4 parameters and return value of TResult.
 func RunTaskF41[TResult any, T1, T2, T3, T4 any](fn core.F41[T1, T2, T3, T4, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4)
 	return t
 }
@@ -1418,9 +1424,9 @@ func RunTaskF41[TResult any, T1, T2, T3, T4 any](fn core.F41[T1, T2, T3, T4, TRe
 // 5 parameters and return value of TResult.
 func RunTaskF51[TResult any, T1, T2, T3, T4, T5 any](fn core.F51[T1, T2, T3, T4, T5, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5)
 	return t
 }
@@ -1429,9 +1435,9 @@ func RunTaskF51[TResult any, T1, T2, T3, T4, T5 any](fn core.F51[T1, T2, T3, T4,
 // 6 parameters and return value of TResult.
 func RunTaskF61[TResult any, T1, T2, T3, T4, T5, T6 any](fn core.F61[T1, T2, T3, T4, T5, T6, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6)
 	return t
 }
@@ -1440,9 +1446,9 @@ func RunTaskF61[TResult any, T1, T2, T3, T4, T5, T6 any](fn core.F61[T1, T2, T3,
 // 7 parameters and return value of TResult.
 func RunTaskF71[TResult any, T1, T2, T3, T4, T5, T6, T7 any](fn core.F71[T1, T2, T3, T4, T5, T6, T7, TResult], cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6, p7 T7) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6, p7)
 	return t
 }
@@ -1451,9 +1457,9 @@ func RunTaskF71[TResult any, T1, T2, T3, T4, T5, T6, T7 any](fn core.F71[T1, T2,
 // 8 parameters and return value of TResult.
 func RunTaskF81[TResult any, T1, T2, T3, T4, T5, T6, T7, T8 any](fn func(T1, T2, T3, T4, T5, T6, T7, T8) TResult, cancellationToken *CancellationToken, p1 T1, p2 T2, p3 T3, p4 T4, p5 T5, p6 T6, p7 T7, p8 T8) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	t.Start(cancellationToken, p1, p2, p3, p4, p5, p6, p7, p8)
 	return t
 }
@@ -1462,9 +1468,9 @@ func RunTaskF81[TResult any, T1, T2, T3, T4, T5, T6, T7, T8 any](fn func(T1, T2,
 // any parameters and return value of TResult.
 func NewTaskAny[TResult any](fn func(states ...any) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[:len(a)-1]...)
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 
@@ -1472,9 +1478,9 @@ func NewTaskAny[TResult any](fn func(states ...any) TResult) TaskAny[TResult] {
 // 1 parameter and return value of TResult.
 func NewTaskF11[TResult any, T any](fn func(T) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 
@@ -1482,9 +1488,9 @@ func NewTaskF11[TResult any, T any](fn func(T) TResult) TaskAny[TResult] {
 // 2 parameters and return value of TResult.
 func NewTaskF21[TResult any, T1, T2 any](fn func(T1, T2) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 
@@ -1492,9 +1498,9 @@ func NewTaskF21[TResult any, T1, T2 any](fn func(T1, T2) TResult) TaskAny[TResul
 // 3 parameters and return value of TResult.
 func NewTaskF31[TResult any, T1, T2, T3 any](fn func(T1, T2, T3) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 
@@ -1502,9 +1508,9 @@ func NewTaskF31[TResult any, T1, T2, T3 any](fn func(T1, T2, T3) TResult) TaskAn
 // 4 parameters and return value of TResult.
 func NewTaskF41[TResult any, T1, T2, T3, T4 any](fn func(T1, T2, T3, T4) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 
@@ -1512,9 +1518,9 @@ func NewTaskF41[TResult any, T1, T2, T3, T4 any](fn func(T1, T2, T3, T4) TResult
 // 5 parameters and return value of TResult.
 func NewTaskF51[TResult any, T1, T2, T3, T4, T5 any](fn func(T1, T2, T3, T4, T5) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 
@@ -1522,9 +1528,9 @@ func NewTaskF51[TResult any, T1, T2, T3, T4, T5 any](fn func(T1, T2, T3, T4, T5)
 // 6 parameters and return value of TResult.
 func NewTaskF61[TResult any, T1, T2, T3, T4, T5, T6 any](fn func(T1, T2, T3, T4, T5, T6) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 
@@ -1532,9 +1538,9 @@ func NewTaskF61[TResult any, T1, T2, T3, T4, T5, T6 any](fn func(T1, T2, T3, T4,
 // any parameters and return value of TResult.
 func NewTaskF71[TResult any, T1, T2, T3, T4, T5, T6, T7 any](fn func(T1, T2, T3, T4, T5, T6, T7) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 
@@ -1542,9 +1548,9 @@ func NewTaskF71[TResult any, T1, T2, T3, T4, T5, T6, T7 any](fn func(T1, T2, T3,
 // 8 parameters and return value of TResult.
 func NewTaskF81[TResult any, T1, T2, T3, T4, T5, T6, T7, T8 any](fn func(T1, T2, T3, T4, T5, T6, T7, T8) TResult) TaskAny[TResult] {
 	t := &taskAny[TResult]{}
-	t.Ctor(global.get(func(a ...any) {
+	t.Ctor(func(a ...any) {
 		(a[len(a)-1].(*taskAny[TResult]))._rch <- fn(a[0].(T1), a[1].(T2), a[2].(T3), a[3].(T4), a[4].(T5), a[5].(T6), a[6].(T7), a[7].(T8))
-	}), &contextResult[TResult]{})
+	}, &contextResult[TResult]{})
 	return t
 }
 

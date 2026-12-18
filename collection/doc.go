@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 // Package collection provides encapsulation for collection operations.
@@ -12,8 +12,7 @@
 //
 //	collection\        # definition and implementation of collection related interfaces
 //	  │── btree\       # ordered in-memory tree (controlled use; not yet production GA)
-//	  │── generic\     # some general utility classes
-//	  └── go.mod
+//	  └── generic\     # some general utility classes
 //
 // # Implementation specifications for collections
 //
@@ -40,7 +39,3 @@
 package collection
 
 // @ Create by 18lii 2022-4-17
-//   collection\        # definition and implementation of collection related interfaces
-//     │── btree\    # ordered in-memory tree (controlled use; not yet production GA)
-//     │── generic\  # thread safe dictionary (encapsulation of 'sync.Map')
-//     └── go.mod

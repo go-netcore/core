@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package core
@@ -20,7 +20,6 @@ package core
 import (
 	"fmt"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 )
@@ -562,56 +561,11 @@ func createInstance(typ reflect.Type, args []any) any {
 	return value.Elem().Interface()
 }
 
-// Get reflect.Type sub type, reflect.Type.Elem()
-func __elem(p reflect.Type) reflect.Type {
-	return p.Elem()
-}
-
-// Get type name, function
-func __func(ptr uintptr) string {
-	return runtime.FuncForPC(ptr).Name()
-}
-
-// Get type name, reference
-func __string(t reflect.Type) string {
-	return t.String()
-}
-
-// Get type name，instance
-func __name(t reflect.Type) string {
-	return t.Name()
-}
-
 var __separator = "/"
-
-// Build type full name
-func __full(t *_type) string {
-	return strings.TrimPrefix(t.declaringReference.PkgPath()+__separator+t.declaringReference.Name(), __separator)
-}
-
-// Build type full name
-func __flag(t *_type) string {
-	return strings.TrimPrefix(t.declaringReference.PkgPath()+__separator+t.reflectionReference.String(), __separator)
-}
 
 // When isPointer && isInterface = true, thrown exception.
 func __panic() {
 	panic("cannot get type information by nil")
-}
-
-// Get pointer to the object instance of reflect.Value reflect.Interface
-func __new(t reflect.Type) reflect.Value {
-	return reflect.New(t)
-}
-
-// Get generic instance of reflect.Value interface object, value type
-func __ref(v reflect.Value) any {
-	return v.Elem().Interface()
-}
-
-// Get generic instance of reflect.Value interface object, reference type
-func __val(v reflect.Value) any {
-	return v.Interface()
 }
 
 // Call the constructor that matches the specified instance with the parameter list

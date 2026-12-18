@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package collection
@@ -23,7 +23,7 @@ type ICollection[T any] interface {
 	// Clear the elements in the collection, keeping the references
 	// to the collection unchanged.
 	Clear()
-	// Remove elements from the specified index in the collection.
+	// Remove the first matching element from the collection.
 	//
 	// Allow the use of custom equality comparators.
 	Remove(value T, comparer IEqualityComparer[T]) bool
@@ -31,7 +31,8 @@ type ICollection[T any] interface {
 	//
 	// Allow the use of custom equality comparators.
 	Contains(value T, comparer IEqualityComparer[T]) bool
-	// CopyTo copy the collection to the target slice, consistent with the
-	// built-in 'copy' function.
+	// CopyTo allocates a new slice containing count elements beginning at the
+	// source index and assigns it to array. It does not overwrite an existing
+	// destination buffer.
 	CopyTo(array *[]T, index, count int)
 }

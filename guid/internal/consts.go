@@ -1,33 +1,21 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package internal
 
 import (
-	"crypto/md5"
 	"crypto/rand"
-	"fmt"
 	"io"
-	"os"
-	_ "unsafe"
 )
 
-var machineId []byte = createMachineId()
+const (
+	uuidTimestampMask uint64 = 1<<48 - 1
+	uuidVersion7      byte   = 0x70
+	uuidVariantRFC    byte   = 0x80
+)
 
-func createMachineId() []byte {
-	var sum [4]byte
-	id := sum[:]
-	hn, he := os.Hostname()
-	if he != nil {
-		_, re := io.ReadFull(rand.Reader, id)
-		if re != nil {
-			panic(fmt.Errorf("cannot get hostname: %v; %v", he, re))
-		}
-		return id
-	}
-	hw := md5.New()
-	hw.Write([]byte(hn))
-	copy(id, hw.Sum(nil))
-	return id
+func fillRandom(buffer []byte) error {
+	_, err := io.ReadFull(rand.Reader, buffer)
+	return err
 }

@@ -1,3 +1,7 @@
+// Copyright (c) 2025 18lii. All rights reserved. Use of this
+// source code is governed by the Apache License 2.0, which can
+// be found in the LICENSE file.
+
 package caching
 
 import (
@@ -67,6 +71,40 @@ func TestMemoryCacheCopiesInputAndOutput(t *testing.T) {
 	second := cache.Get("key")
 	if !bytes.Equal(second, []byte("original")) {
 		t.Fatalf("cache returned an aliased value: %q", second)
+	}
+}
+
+func TestMemoryCacheTryGetValue(t *testing.T) {
+	cache := core.New[*MemoryCache](10)
+	defer cache.Dispose()
+
+	if value, ok := cache.TryGetValue("missing"); ok || value != nil {
+		t.Fatalf("TryGetValue(missing) = (%#v, %v), want (nil, false)", value, ok)
+	}
+
+	cache.Set("key", []byte("value"), Options{})
+	value, ok := cache.TryGetValue("key")
+	if !ok {
+		t.Fatal("TryGetValue should find an existing entry")
+	}
+	first, ok := value.([]byte)
+	if !ok || !bytes.Equal(first, []byte("value")) {
+		t.Fatalf("TryGetValue returned %#v, want []byte(\"value\")", value)
+	}
+	first[0] = 'X'
+	if again, ok := cache.TryGetValue("key"); !ok || !bytes.Equal(again.([]byte), []byte("value")) {
+		t.Fatalf("TryGetValue returned an aliased value: %#v", again)
+	}
+
+	cache.Set("empty", []byte{}, Options{})
+	if value, ok := cache.TryGetValue("empty"); !ok || len(value.([]byte)) != 0 {
+		t.Fatalf("TryGetValue(empty) = (%#v, %v), want non-nil empty value and true", value, ok)
+	}
+
+	cache.Set("expired", []byte("value"), Options{AbsoluteExpirationRelativeToNow: 20 * time.Millisecond})
+	time.Sleep(40 * time.Millisecond)
+	if value, ok := cache.TryGetValue("expired"); ok || value != nil {
+		t.Fatalf("TryGetValue(expired) = (%#v, %v), want (nil, false)", value, ok)
 	}
 }
 

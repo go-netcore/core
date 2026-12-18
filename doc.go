@@ -126,7 +126,7 @@
 //	fmt.Printf("id is %d; name is %s", instance.id, instance.name)// "id is 1; name is other"
 //
 //	// using value type
-//	var instance any = CreateInstance(TypeOf[*SomeObject](), "other")
+//	var instance any = CreateInstance(TypeOf[SomeObject](), "other")
 //	// automatically called the constructor with parameter list (string)
 //	fmt.Printf("id is %d; name is %s", instance.id, instance.name)// "id is 1; name is other"
 //

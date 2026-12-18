@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package collection
@@ -35,7 +35,7 @@ func Select[T any, TResult any](source IEnumerable[T], selector func(T) TResult)
 	for e.MoveNext() {
 		t = append(t, selector(e.Current()))
 	}
-	return AsEnumerable(t...)
+	return enumerable[TResult](t)
 }
 
 // Where filter a sequence of values based on predicate.
@@ -48,7 +48,7 @@ func Where[T any](source IEnumerable[T], predicate func(T) bool) IEnumerable[T] 
 			t = append(t, c)
 		}
 	}
-	return AsEnumerable(t...)
+	return enumerable[T](t)
 }
 
 // ToList Convert any collection instance that implements the IEnumerable[T]
@@ -70,5 +70,5 @@ func (t enumerable[T]) Count() int {
 }
 
 func (t enumerable[T]) ToArray() []T {
-	return append([]T(nil), t...)
+	return append([]T{}, t...)
 }

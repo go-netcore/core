@@ -1,8 +1,10 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package collection
+
+import "slices"
 
 type ReadonlyCollection[T any] interface {
 	IEnumerable[T]
@@ -15,7 +17,13 @@ type readonly[T IComparer[T]] []T
 
 func (t *readonly[T]) Ctor() {}
 func (t *readonly[T]) Ctor_(collection IEnumerable[T]) {
-	*t = append(*t, collection.ToArray()...)
+	if count := collection.Count(); count > 0 {
+		*t = slices.Grow(*t, count)
+	}
+	e := collection.GetEnumerator()
+	for e.MoveNext() {
+		*t = append(*t, e.Current())
+	}
 }
 
 func (t *readonly[T]) IsReadonly() bool { return true }
@@ -23,7 +31,7 @@ func (t *readonly[T]) IsReadonly() bool { return true }
 func (t *readonly[T]) Count() int { return len(*t) }
 
 func (t *readonly[T]) Contains(value T, comparer IEqualityComparer[T]) bool {
-	return t.IndexOf(value, comparer) > -1
+	return t.IndexOf(value, comparer) >= 0
 }
 
 func (t *readonly[T]) GetEnumerator() IEnumerator[T] {
@@ -31,45 +39,34 @@ func (t *readonly[T]) GetEnumerator() IEnumerator[T] {
 }
 
 func (t *readonly[T]) IndexOf(value T, comparer IEqualityComparer[T]) int {
-	i, _ := DoublePiece(*t, func(a T) bool {
+	for index, item := range *t {
 		if comparer != nil {
-			return comparer.Equals(a, value)
-		} else {
-			return a.CompareTo(value) == 0
+			if comparer.Equals(item, value) {
+				return index
+			}
+		} else if item.CompareTo(value) == 0 {
+			return index
 		}
-	})
-	if len(i) > 0 {
-		return i[0]
-	} else {
-		return -1
 	}
+	return -1
 }
 
-func (t *readonly[T]) ToArray() []T { return append([]T(nil), (*t)...) }
+func (t *readonly[T]) ToArray() []T { return append([]T{}, (*t)...) }
 
 func (t *readonly[T]) ToList() *List[T] {
-	l := &List[T]{}
-	l.AddRange(t)
-	return l
+	result := &List[T]{}
+	result.CtorArray(*t)
+	return result
 }
 
 func (t *readonly[T]) CopyTo(array *[]T, index, count int) {
 	if array == nil {
 		panic("target array cannot be nil")
 	}
-	if index < 0 || count < 0 || index > len(*t) || index+count > len(*t) {
+	if index < 0 || count < 0 || index > len(*t) || count > len(*t)-index {
 		panic("Index value out of bounds")
 	}
 	result := make([]T, count)
 	copy(result, (*t)[index:index+count])
 	*array = result
 }
-
-/*Len sort.Interface接口实现 */
-func (t *readonly[T]) Len() int { return len(*t) }
-
-/*Less sort.Interface接口实现 */
-func (t *readonly[T]) Less(i, j int) bool { return (*t)[i].CompareTo((*t)[j]) < 0 }
-
-/*Swap sort.Interface接口实现 */
-func (t *readonly[T]) Swap(i, j int) { (*t)[i], (*t)[j] = (*t)[j], (*t)[i] }

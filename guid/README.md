@@ -10,18 +10,24 @@
 
 ## GUID
 
-`NewGuid()` 生成基于时间、机器标识、进程 ID 和递增序列的 16 字节标识。`NewGuidWithArray` 可将外部提供的 16 字节数组包装为不可变 GUID。
+`NewGuid()` 生成 RFC 9562 UUID v7：前 48 位为 Unix 毫秒时间戳，随后包含版本位（7）、RFC 变体位及 74 位密码学安全随机数。
+
+内部按 RFC 规范字节序保存；`Bytes()` 与 `NewGuidWithArray` 使用 `.NET Guid.ToByteArray()` 的二进制布局，可与 .NET 双向互通。
 
 ```go
 id := guid.NewGuid()
-plain := id.ToString()              // 32 位十六进制字符串
-microsoft := id.ToMicrosoftString() // 36 位微软风格字符串
+plain := id.ToString()              // N 格式，32 位小写十六进制字符串
+microsoft := id.ToMicrosoftString() // D 格式，36 位 .NET 默认字符串
+
+parsed, ok := guid.TryParse(microsoft)
 ```
 
 示例：
 
-* 普通格式：`66603ea538408780c79c47ddc57f548b`
-* 微软风格：`66603ea5-3840-8780-c79c-47ddc57f548b`
+* N 格式：`01923f7e8a1b7012b456789abcdef011`
+* D 格式：`01923f7e-8a1b-7012-b456-789abcdef011`
+
+`TryParse` 支持 `N`、`D`、`B`、`P`、`X` 五种格式，忽略大小写及首尾空白；解析失败返回 `nil, false`。任意合法的 128 位值均可解析，不强制校验 UUID 版本与变体位。
 
 ## Snowflake
 
@@ -33,4 +39,4 @@ value := id.ToUint64()
 text := id.ToString()
 ```
 
-> GUID 与 Snowflake 都用于标识生成，不是密码学安全随机数，不应直接用作访问令牌、密码或密钥。
+> GUID 与 Snowflake 均用于标识生成，不应直接用作访问令牌、密码或密钥。UUID v7 的文本和二进制形式均暴露其 48 位时间戳。

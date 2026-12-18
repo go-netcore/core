@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package collection
@@ -14,6 +14,7 @@ package collection
 //***************************************************************************
 
 import (
+	"slices"
 	"sort"
 )
 
@@ -39,8 +40,16 @@ type IList[T IComparer[T]] interface {
 // querying, adding, removing, iterating, and other complex operations.
 //
 // Performance is not as good as slice, use with caution.
-// TODO: Need optimization to solve problem Struct has methods on both value and pointer receivers
 type List[T IComparer[T]] []T
+
+type listSorter[T IComparer[T]] struct {
+	_list *List[T]
+	_less func(T, T) bool
+}
+
+func (t listSorter[T]) Len() int           { return len(*t._list) }
+func (t listSorter[T]) Less(i, j int) bool { return t._less((*t._list)[i], (*t._list)[j]) }
+func (t listSorter[T]) Swap(i, j int)      { (*t._list)[i], (*t._list)[j] = (*t._list)[j], (*t._list)[i] }
 
 // Ctor is default constructor.
 func (t *List[T]) Ctor() {}
@@ -50,7 +59,7 @@ func (t *List[T]) Capacity() int { return cap(*t) }
 
 // CtorRange initialize List using specified IEnumerable instance.
 func (t *List[T]) CtorRange(collection IEnumerable[T]) {
-	*t = append(*t, collection.ToArray()...)
+	t.AddRange(collection)
 }
 
 // CtorSlice initialize List using specified slice instance.
@@ -71,12 +80,13 @@ func (t *List[T]) Add(value T) { *t = append(*t, value) }
 
 // AddRange add the collection of elements to the List
 func (t *List[T]) AddRange(collection IEnumerable[T]) {
-	r := make([]T, 0)
+	if count := collection.Count(); count > 0 {
+		*t = slices.Grow(*t, count)
+	}
 	e := collection.GetEnumerator()
 	for e.MoveNext() {
-		r = append(r, e.Current())
+		*t = append(*t, e.Current())
 	}
-	*t = append(*t, r...)
 }
 
 // Insert the specified element into the specified position of the List.
@@ -84,13 +94,13 @@ func (t *List[T]) Insert(index int, item T) {
 	if index < 0 || index > len(*t) {
 		panic("index out of range")
 	}
-	p := append([]T{}, (*t)[:index]...)
-	n := append([]T{}, (*t)[index:]...)
-	p = append(p, item)
-	*t = append(p, n...)
+	var zero T
+	*t = append(*t, zero)
+	copy((*t)[index+1:], (*t)[index:])
+	(*t)[index] = item
 }
 
-// Remove the specified element and return the successfully removed element;
+// Remove the first matching element and report whether an element was removed.
 //
 // Allow the use of custom equality comparators, 'comparer' can be nil.
 func (t *List[T]) Remove(item T, comparer IEqualityComparer[T]) bool {
@@ -101,12 +111,14 @@ func (t *List[T]) Remove(item T, comparer IEqualityComparer[T]) bool {
 // RemoveAt remove the elements with the specified index from the collection, and
 // the indexes of all elements after the parameter index will change accordingly.
 func (t *List[T]) RemoveAt(index int) bool {
-	if index >= len(*t) || index < 0 {
+	length := len(*t)
+	if index >= length || index < 0 {
 		return false
 	}
-	p := append([]T{}, (*t)[:index]...)
-	n := append([]T{}, (*t)[index+1:]...)
-	*t = append(p, n...)
+	copy((*t)[index:], (*t)[index+1:length])
+	var zero T
+	(*t)[length-1] = zero
+	*t = (*t)[:length-1]
 	return true
 }
 
@@ -126,24 +138,26 @@ func (t *List[T]) ForEach(action func(index int, element T)) {
 //
 // Performance may be lower than the system's native methods, use with caution!
 func (t *List[T]) IndexOf(value T, comparer IEqualityComparer[T]) int {
-	i, _ := DoublePiece(*t, func(a T) bool {
+	for index, item := range *t {
 		if comparer != nil {
-			return comparer.Equals(a, value)
-		} else {
-			return a.CompareTo(value) == 0
+			if comparer.Equals(item, value) {
+				return index
+			}
+		} else if item.CompareTo(value) == 0 {
+			return index
 		}
-	})
-
-	if len(i) > 0 {
-		return i[0]
-	} else {
-		return -1
 	}
+	return -1
 }
 
-// Sort the elements in the List according to the specified comparison delegation.
+// Sort the elements in the List in place using a stable sort. If comparer is
+// nil, elements are compared using CompareTo.
 func (t *List[T]) Sort(comparer func(T, T) bool) {
-	sort.SliceStable(t, func(i, j int) bool { return comparer((*t)[i], (*t)[j]) })
+	if comparer == nil {
+		sort.Stable(t)
+		return
+	}
+	sort.Stable(listSorter[T]{_list: t, _less: comparer})
 }
 
 // Count the number of elements in the current collection.
@@ -151,8 +165,16 @@ func (t *List[T]) Count() int { return len(*t) }
 
 // CountBy count the number of elements by the specified predicate.
 func (t *List[T]) CountBy(predicate func(T) bool) int {
-	i, _ := DoublePiece(*t, func(a T) bool { return predicate(a) })
-	return len(i)
+	if predicate == nil {
+		panic("the predicate delegate cannot be nil")
+	}
+	count := 0
+	for _, item := range *t {
+		if predicate(item) {
+			count++
+		}
+	}
+	return count
 }
 
 // All test whether all elements meet the specified predicate. The
@@ -164,7 +186,12 @@ func (t *List[T]) All(predicate func(T) bool) bool {
 	if predicate == nil {
 		panic("the predicate delegate cannot be nil")
 	}
-	return t.CountBy(predicate) == len(*t)
+	for _, item := range *t {
+		if !predicate(item) {
+			return false
+		}
+	}
+	return true
 }
 
 // Any test whether any elements meet the specified predicate. The
@@ -174,23 +201,30 @@ func (t *List[T]) All(predicate func(T) bool) bool {
 // Performance may be lower than the system's native methods, use with caution!
 func (t *List[T]) Any(predicate func(T) bool) bool {
 	if predicate == nil {
-		return len(*t) > 0
+		panic("the predicate delegate cannot be nil")
 	}
-	_, i := DoublePiece(*t, func(a T) bool { return predicate(a) })
-	return len(i) > 0
+	for _, item := range *t {
+		if predicate(item) {
+			return true
+		}
+	}
+	return false
 }
 
 // Contains test whether the collection contains the specified element.
 //
 // Allow the use of custom equality comparators, 'comparer' can be nil.
 func (t *List[T]) Contains(value T, comparer IEqualityComparer[T]) bool {
-	return t.Any(func(a T) bool {
+	for _, item := range *t {
 		if comparer != nil {
-			return comparer.Equals(a, value)
-		} else {
-			return a.CompareTo(value) == 0
+			if comparer.Equals(item, value) {
+				return true
+			}
+		} else if item.CompareTo(value) == 0 {
+			return true
 		}
-	})
+	}
+	return false
 }
 
 // ElementAt get the element of the specified index.
@@ -210,15 +244,13 @@ func (t *List[T]) Empty() *List[T] { return &List[T]{} }
 // Allow the use of custom equality comparators, 'comparer' can be nil.
 func (t *List[T]) Distinct(comparer IEqualityComparer[T]) *List[T] {
 	result := &List[T]{}
-	for _, v := range *t {
-		if !result.Any(func(a T) bool {
-			if comparer == nil {
-				return v.CompareTo(a) == 0
-			} else {
-				return comparer.Equals(v, a)
-			}
-		}) {
-			result.Add(v)
+	if len(*t) == 0 {
+		return result
+	}
+	seen := newListHashSet[T](len(*t))
+	for _, value := range *t {
+		if seen.add(value, comparer) {
+			result.Add(value)
 		}
 	}
 	return result
@@ -228,51 +260,63 @@ func (t *List[T]) Distinct(comparer IEqualityComparer[T]) *List[T] {
 //
 // Allow the use of custom equality comparators, 'comparer' can be nil.
 func (t *List[T]) Except(target IEnumerable[T], comparer IEqualityComparer[T]) *List[T] {
-	r := &List[T]{}
-	t.collect(target, func(inside List[T], enumerator IEnumerator[T]) {
-		for enumerator.MoveNext() {
-			if !inside.Any(func(a T) bool {
-				if comparer != nil {
-					return comparer.Equals(enumerator.Current(), a)
-				} else {
-					return enumerator.Current().CompareTo(a) == 0
-				}
-			}) {
-				r.Add(enumerator.Current())
-			}
+	result := &List[T]{}
+	if len(*t) == 0 {
+		return result
+	}
+	targetSet := newListHashSetFrom(target, comparer)
+	emitted := newListHashSet[T](len(*t))
+	for _, value := range *t {
+		if !targetSet.contains(value, comparer) && emitted.add(value, comparer) {
+			result.Add(value)
 		}
-	})
-	return r
+	}
+	return result
 }
 
 // Intersect get the intersection between the instance and the target set.
 //
 // Allow the use of custom equality comparators, 'comparer' can be nil.
 func (t *List[T]) Intersect(target IEnumerable[T], comparer IEqualityComparer[T]) *List[T] {
-	r := &List[T]{}
-	t.collect(target, func(inside List[T], enumerator IEnumerator[T]) {
-		for enumerator.MoveNext() {
-			if inside.Any(func(a T) bool {
-				if comparer != nil {
-					return comparer.Equals(enumerator.Current(), a)
-				} else {
-					return enumerator.Current().CompareTo(a) == 0
-				}
-			}) {
-				r.Add(enumerator.Current())
-			}
+	result := &List[T]{}
+	if len(*t) == 0 {
+		return result
+	}
+	targetSet := newListHashSetFrom(target, comparer)
+	emitted := newListHashSet[T](len(*t))
+	for _, value := range *t {
+		if targetSet.contains(value, comparer) && emitted.add(value, comparer) {
+			result.Add(value)
 		}
-	})
-	return r
+	}
+	return result
 }
 
-// Union get the union between the instance and the target set.
-//
-// Allow the use of custom equality comparators, 'comparer' can be nil.
+// Union returns a new List containing the distinct elements of the instance
+// followed by the distinct elements of target which are not already present.
+// Element equality uses CompareTo and GetHashCode.
 func (t *List[T]) Union(target IEnumerable[T]) *List[T] {
+	return t.UnionWithComparer(target, nil)
+}
+
+// UnionWithComparer returns a new List containing the distinct elements of
+// the instance followed by the distinct elements of target which are not
+// already present. The comparer may be nil.
+func (t *List[T]) UnionWithComparer(target IEnumerable[T], comparer IEqualityComparer[T]) *List[T] {
 	result := &List[T]{}
-	result.AddRange(t)
-	result.AddRange(target)
+	seen := newListHashSet[T](len(*t) + target.Count())
+	for _, value := range *t {
+		if seen.add(value, comparer) {
+			result.Add(value)
+		}
+	}
+	e := target.GetEnumerator()
+	for e.MoveNext() {
+		value := e.Current()
+		if seen.add(value, comparer) {
+			result.Add(value)
+		}
+	}
 	return result
 }
 
@@ -287,10 +331,9 @@ func (t *List[T]) First(predicate func(T) bool) T {
 	if predicate == nil {
 		return (*t)[0]
 	}
-	e := t.GetEnumerator()
-	for e.MoveNext() {
-		if predicate(e.Current()) {
-			return e.Current()
+	for _, item := range *t {
+		if predicate(item) {
+			return item
 		}
 	}
 	panic("not found element in this collection")
@@ -308,10 +351,9 @@ func (t *List[T]) FirstOrDefault(predicate func(T) bool) T {
 	if predicate == nil {
 		return (*t)[0]
 	}
-	e := t.GetEnumerator()
-	for e.MoveNext() {
-		if predicate(e.Current()) {
-			return e.Current()
+	for _, item := range *t {
+		if predicate(item) {
+			return item
 		}
 	}
 	var r T
@@ -319,7 +361,7 @@ func (t *List[T]) FirstOrDefault(predicate func(T) bool) T {
 }
 
 // Last get the last element of the specified predicate. When the
-// 'predicate' is nil, return element of index . If there are no
+// 'predicate' is nil, return element of the last index. If there are no
 // elements that meet the condition or the collection is empty, throw
 // an exception.
 func (t *List[T]) Last(predicate func(T) bool) T {
@@ -338,7 +380,7 @@ func (t *List[T]) Last(predicate func(T) bool) T {
 }
 
 // LastOrDefault get the last element of the specified predicate.
-// When the 'predicate' is nil, return element of index 0. If there
+// When the 'predicate' is nil, return element of the last index. If there
 // are no elements that meet the condition or the collection is empty,
 // return the default value of T.
 func (t *List[T]) LastOrDefault(predicate func(T) bool) T {
@@ -362,13 +404,13 @@ func (t *List[T]) LastOrDefault(predicate func(T) bool) T {
 // Range get elements within a specified range and return a new collection,
 // following the same principle as regular slicing operations; If the index
 // is out of bounds, throw an exception.
-func (t *List[T]) Range(start int, count int) List[T] {
-	if start < 0 || count < 0 || start > len(*t) || start+count > len(*t) {
+func (t *List[T]) Range(start int, count int) *List[T] {
+	if start < 0 || count < 0 || start > len(*t) || count > len(*t)-start {
 		panic("Index value out of bounds")
 	}
 	result := make(List[T], count)
 	copy(result, (*t)[start:start+count])
-	return result
+	return &result
 }
 
 // Skip the specified number of elements, returns all subsequent elements,
@@ -411,10 +453,16 @@ func (t *List[T]) Reverse() *List[T] {
 
 // Where get the elements by the specified predicate
 func (t *List[T]) Where(predicate func(T) bool) *List[T] {
-	_, v := DoublePiece(*t, predicate)
-	r := &List[T]{}
-	r.CtorSlice(v...)
-	return r
+	if predicate == nil {
+		panic("the predicate delegate cannot be nil")
+	}
+	result := &List[T]{}
+	for _, item := range *t {
+		if predicate(item) {
+			result.Add(item)
+		}
+	}
+	return result
 }
 
 func (t *List[T]) AsEnumerable() IEnumerable[T] { return t }
@@ -430,7 +478,7 @@ func (t *List[T]) CopyTo(array *[]T, index, count int) {
 	if array == nil {
 		panic("target array cannot be nil")
 	}
-	if index < 0 || count < 0 || index > len(*t) || index+count > len(*t) {
+	if index < 0 || count < 0 || index > len(*t) || count > len(*t)-index {
 		panic("Index value out of bounds")
 	}
 	result := make([]T, count)
@@ -446,17 +494,87 @@ func (t *List[T]) Less(i, j int) bool { return (*t)[i].CompareTo((*t)[j]) < 0 }
 
 func (t *List[T]) Swap(i, j int) { (*t)[i], (*t)[j] = (*t)[j], (*t)[i] }
 
-func (t *List[T]) collect(target IEnumerable[T], predicate func(List[T], IEnumerator[T])) {
-	p := List[T]{}
-	p.AddRange(target)
-	var e IEnumerator[T]
-	var inside List[T]
-	if t.Count()-target.Count() > 0 { //判断哪个集合长度大
-		inside = p            /* 如果t集合长度大于target集合，那么target集合为内侧集合 */
-		e = t.GetEnumerator() /* 如果t集合长度大于target集合，那么t集合为外侧迭代集合 */
-	} else {
-		inside = *t
-		e = target.GetEnumerator()
+type listHashSet[T IComparer[T]] struct {
+	first map[uint32]T
+	more  map[uint32][]T
+}
+
+func newListHashSet[T IComparer[T]](capacity int) listHashSet[T] {
+	if capacity < 0 {
+		capacity = 0
 	}
-	predicate(inside, e)
+	var result listHashSet[T]
+	if capacity > 0 {
+		result.first = make(map[uint32]T, capacity)
+	}
+	return result
+}
+
+func newListHashSetFrom[T IComparer[T]](collection IEnumerable[T], comparer IEqualityComparer[T]) listHashSet[T] {
+	result := newListHashSet[T](collection.Count())
+	e := collection.GetEnumerator()
+	for e.MoveNext() {
+		result.add(e.Current(), comparer)
+	}
+	return result
+}
+
+func (t *listHashSet[T]) add(value T, comparer IEqualityComparer[T]) bool {
+	if t.first == nil {
+		t.first = make(map[uint32]T)
+	}
+	hash := listValueHash(value, comparer)
+	first, ok := t.first[hash]
+	if !ok {
+		t.first[hash] = value
+		return true
+	}
+	if listValueEqual(value, first, comparer) {
+		return false
+	}
+	bucket := t.more[hash]
+	for _, existing := range bucket {
+		if listValueEqual(value, existing, comparer) {
+			return false
+		}
+	}
+	if t.more == nil {
+		t.more = make(map[uint32][]T)
+	}
+	t.more[hash] = append(bucket, value)
+	return true
+}
+
+func (t *listHashSet[T]) contains(value T, comparer IEqualityComparer[T]) bool {
+	if t.first == nil {
+		return false
+	}
+	hash := listValueHash(value, comparer)
+	first, ok := t.first[hash]
+	if !ok {
+		return false
+	}
+	if listValueEqual(value, first, comparer) {
+		return true
+	}
+	for _, existing := range t.more[hash] {
+		if listValueEqual(value, existing, comparer) {
+			return true
+		}
+	}
+	return false
+}
+
+func listValueHash[T IComparer[T]](value T, comparer IEqualityComparer[T]) uint32 {
+	if comparer != nil {
+		return comparer.GetHashCode(value)
+	}
+	return value.GetHashCode()
+}
+
+func listValueEqual[T IComparer[T]](left, right T, comparer IEqualityComparer[T]) bool {
+	if comparer != nil {
+		return comparer.Equals(left, right)
+	}
+	return left.CompareTo(right) == 0
 }

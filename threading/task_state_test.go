@@ -1,3 +1,7 @@
+// Copyright (c) 2025 18lii. All rights reserved. Use of this
+// source code is governed by the Apache License 2.0, which can
+// be found in the LICENSE file.
+
 package threading
 
 import (
@@ -64,6 +68,62 @@ func TestTaskStateLifecycle(t *testing.T) {
 		failed := FromError(errors.New("failed"))
 		if state := TaskStateOf(failed); state != TaskFaulted {
 			t.Fatalf("FromError state = %s, want faulted", state)
+		}
+	})
+}
+
+func TestRunWithoutCancellationTokenKeepsNilLifetime(t *testing.T) {
+	t.Run("task", func(t *testing.T) {
+		plainTask := RunTask(func(...any) {}, nil)
+		plainTask.Wait()
+
+		impl, ok := plainTask.(*task)
+		if !ok {
+			t.Fatalf("task type = %T, want *task", plainTask)
+		}
+		if impl.lifetime() != nil {
+			t.Fatal("task created without cancellation token should have nil lifetime")
+		}
+		if state := TaskStateOf(plainTask); state != TaskSucceeded {
+			t.Fatalf("task state = %s, want succeeded", state)
+		}
+	})
+
+	t.Run("result task", func(t *testing.T) {
+		task := RunTaskAny(func(...any) int { return 42 }, nil)
+		if result := task.Result(); result != 42 {
+			t.Fatalf("result = %d, want 42", result)
+		}
+
+		impl, ok := task.(*taskAny[int])
+		if !ok {
+			t.Fatalf("result task type = %T, want *taskAny[int]", task)
+		}
+		if impl.lifetime() != nil {
+			t.Fatal("result task created without cancellation token should have nil lifetime")
+		}
+		if state := TaskStateOf(task); state != TaskSucceeded {
+			t.Fatalf("result task state = %s, want succeeded", state)
+		}
+	})
+
+	t.Run("explicit token", func(t *testing.T) {
+		source := NewCancellationTokenSource()
+		defer source.Dispose()
+		token := source.Token()
+
+		plainTask := RunTask(func(...any) {}, token)
+		plainTask.Wait()
+		if impl := plainTask.(*task); impl.lifetime() != token {
+			t.Fatal("task did not retain the explicit cancellation token")
+		}
+
+		resultTask := RunTaskAny(func(...any) int { return 7 }, token)
+		if result := resultTask.Result(); result != 7 {
+			t.Fatalf("result = %d, want 7", result)
+		}
+		if impl := resultTask.(*taskAny[int]); impl.lifetime() != token {
+			t.Fatal("result task did not retain the explicit cancellation token")
 		}
 	})
 }

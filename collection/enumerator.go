@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package collection
@@ -25,36 +25,23 @@ type IEnumerator[T any] interface {
 
 /* 泛型集合迭代器接口内部实现 */
 type enumerator[T any] struct {
-	_obj    T
 	_index  int
 	_length int
 	_array  []T
 }
 
-func (e *enumerator[T]) Ctor(array []T) {
-	e._index = -1
-	e._length = len(array)
-	e._array = array
-}
-
 func (e *enumerator[T]) Current() T {
-	if e._index == -1 {
-		panic("invoke 'MoveNext' method before take current element")
+	if e._index < 0 || e._index >= e._length {
+		panic("enumerator is not positioned on an element")
 	}
-	return e._obj
+	return e._array[e._index]
 }
 
 func (e *enumerator[T]) MoveNext() bool {
 	e._index++
-	next := e._index < e._length
-	if next {
-		e._obj = e._array[e._index]
-	}
-	return next
+	return e._index < e._length
 }
 
 func (e *enumerator[T]) Reset() {
 	e._index = -1
-	var t T
-	e._obj = t
 }

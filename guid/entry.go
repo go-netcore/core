@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package guid
@@ -10,9 +10,9 @@ package guid
 //* Create by 18lii 2021-11-21
 //*
 //* Description:
-//* 1. GUID format -> 4byte + 4byte + 2byte + 6byte
-//* 2. Can generate Microsoft style GUID.
-//* 2. Classic snowflake algorithm.
+//* 1. GUID follows RFC 9562 UUID version 7.
+//* 2. GUID binary layout is compatible with .NET Guid.ToByteArray().
+//* 3. Classic snowflake algorithm.
 //*
 //***************************************************************************
 
@@ -22,17 +22,25 @@ type GUID = internal.GUID
 
 type Snowflake = internal.Snowflake
 
-// NewGuid return format:
-//
-//	4 byte time, 4 byte machine ID, 2 byte pid, 6 byte increasing ID
+// NewGuid creates an RFC 9562 UUID version 7 using the current Unix
+// millisecond timestamp and cryptographically secure random data.
 func NewGuid() *GUID {
 	return internal.NewGuid()
 }
 
-// NewGuidWithArray generates globally unique identifiers using a
-// given array.
+// NewGuidWithArray creates a GUID from bytes in .NET Guid.ToByteArray()
+// layout.
 func NewGuidWithArray(arr [16]byte) *GUID {
 	return internal.NewGuidWithArray(arr)
+}
+
+// TryParse parses a GUID in N, D, B, P, or X format. Parsing is
+// case-insensitive and ignores leading and trailing whitespace.
+//
+// Any valid 128-bit value is accepted; UUID version and variant bits are
+// not enforced. It returns nil, false when value is not a valid GUID.
+func TryParse(value string) (*GUID, bool) {
+	return internal.TryParse(value)
 }
 
 // NewSnowFlake uses the snowflake algorithm to generate globally

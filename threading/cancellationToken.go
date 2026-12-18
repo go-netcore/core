@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package threading
@@ -24,11 +24,16 @@ type tokenCallback struct {
 	fn func()
 }
 
+var cancelledTokenDone = func() chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
+}()
+
 // CancellationToken struct, when create instance, default constructor 'Ctor()'
 // must be called. This class must call the default constructor Ctor to initialize.
 type CancellationToken struct {
 	_isCancel  atomic.Bool
-	_event     *event
 	_done      chan struct{}
 	_locker    sync.Mutex
 	_nextID    uint64
@@ -37,8 +42,7 @@ type CancellationToken struct {
 
 // Ctor is default constructor, when create
 func (t *CancellationToken) Ctor() {
-	t._event = &event{_mode: Manual}
-	t._done = make(chan struct{})
+	t._done = nil
 	t._callbacks = make([]tokenCallback, 0)
 }
 
@@ -49,7 +53,23 @@ func (t *CancellationToken) IsCancel() bool {
 
 // Done returns a channel that is closed when the token is cancelled.
 func (t *CancellationToken) Done() <-chan struct{} {
-	return t._done
+	if t._isCancel.Load() {
+		return cancelledTokenDone
+	}
+	t._locker.Lock()
+	if t._done != nil {
+		done := t._done
+		t._locker.Unlock()
+		return done
+	}
+	if t._isCancel.Load() {
+		t._locker.Unlock()
+		return cancelledTokenDone
+	}
+	done := make(chan struct{})
+	t._done = done
+	t._locker.Unlock()
+	return done
 }
 
 // Register is Token cancellation event registration method, when the token is
@@ -106,12 +126,15 @@ func (t *CancellationToken) cancel() bool {
 	t._isCancel.Store(true)
 	callbacks := t._callbacks
 	t._callbacks = nil
-	close(t._done)
+	done := t._done
+	t._done = nil
+	if done != nil {
+		close(done)
+	}
 	t._locker.Unlock()
 
-	// 先唤醒等待 Done 或 event 的调用方，再执行用户回调。回调表已经脱离锁，
+	// 先唤醒等待 Done 的调用方，再执行用户回调。回调表已经脱离锁，
 	// 因此回调内部再次 Register、Cancel 或 Dispose 不会死锁。
-	t._event.Set()
 	for _, callback := range callbacks {
 		callback.fn()
 	}

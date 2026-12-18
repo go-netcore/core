@@ -1,5 +1,5 @@
 // Copyright (c) 2025 18lii. All rights reserved. Use of this
-// source code is governed by Apache-style license that can
+// source code is governed by the Apache License 2.0, which can
 // be found in the LICENSE file.
 
 package caching
@@ -17,6 +17,14 @@ const (
 	defaultMemoryCacheMaxEntries      = 10_000
 	defaultMemoryCacheCleanupInterval = time.Minute
 )
+
+type IMemoryCache interface {
+	Get(key string) []byte
+	Set(key string, value []byte, options Options)
+	Remove(key string)
+	Refresh(key string)
+	TryGetValue(key string) (any, bool)
+}
 
 type memoryCacheEntry struct {
 	key       string
@@ -170,6 +178,16 @@ func (t *MemoryCache) Get(key string) []byte {
 	return cloneBytes(entry.value)
 }
 
+// TryGetValue returns a copy of the cached value and reports whether a usable
+// value exists.
+func (t *MemoryCache) TryGetValue(key string) (any, bool) {
+	value := t.Get(key)
+	if value == nil {
+		return nil, false
+	}
+	return value, true
+}
+
 // GetAsync is asynchronous version of Get.
 func (t *MemoryCache) GetAsync(key string, cancellationToken *threading.CancellationToken) threading.TaskAny[[]byte] {
 	return threading.RunTaskF11(func(k string) []byte {
@@ -249,6 +267,12 @@ func (t *MemoryCache) Set(key string, value []byte, options Options) {
 	entry.expiresAt = expiresAt
 }
 
+// SetAsync is asynchronous version of Set.
+func (t *MemoryCache) SetAsync(key string, value []byte, options Options, cancellationToken *threading.CancellationToken) threading.Task {
+	return threading.RunTaskA3(func(k string, v []byte, o Options) {
+		t.Set(k, v, o)
+	}, cancellationToken, key, cloneBytes(value), options)
+}
 func normalizeExpiration(options Options, now time.Time) (Options, time.Time) {
 	if options.SlidingExpiration > 0 && (!options.AbsoluteExpiration.IsZero() || options.AbsoluteExpirationRelativeToNow > 0) {
 		panic("absolute expiration and sliding expiration cannot be set simultaneously")
@@ -299,11 +323,4 @@ func cloneBytes(value []byte) []byte {
 	result := make([]byte, len(value))
 	copy(result, value)
 	return result
-}
-
-// SetAsync is asynchronous version of Set.
-func (t *MemoryCache) SetAsync(key string, value []byte, options Options, cancellationToken *threading.CancellationToken) threading.Task {
-	return threading.RunTaskA3(func(k string, v []byte, o Options) {
-		t.Set(k, v, o)
-	}, cancellationToken, key, cloneBytes(value), options)
 }

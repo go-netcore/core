@@ -10,18 +10,24 @@
 
 ## GUID
 
-`NewGuid()` generates a 16-byte identifier from time, machine identity, process ID, and an incrementing sequence. `NewGuidWithArray` wraps caller-provided bytes in an immutable GUID value.
+`NewGuid()` generates an RFC 9562 UUID version 7 containing a 48-bit Unix millisecond timestamp, version and variant bits, and 74 cryptographically secure random bits.
+
+The internal representation uses the RFC byte order. `Bytes()` and `NewGuidWithArray` use the `.NET Guid.ToByteArray()` binary layout, allowing values to be exchanged with .NET applications.
 
 ```go
 id := guid.NewGuid()
-plain := id.ToString()              // 32 hexadecimal characters
-microsoft := id.ToMicrosoftString() // 36-character Microsoft style
+plain := id.ToString()              // N format, 32 lowercase hexadecimal characters
+microsoft := id.ToMicrosoftString() // D format, the default 36-character .NET representation
+
+parsed, ok := guid.TryParse(microsoft)
 ```
 
 Examples:
 
-* Plain: `66603ea538408780c79c47ddc57f548b`
-* Microsoft style: `66603ea5-3840-8780-c79c-47ddc57f548b`
+* N format: `01923f7e8a1b7012b456789abcdef011`
+* D format: `01923f7e-8a1b-7012-b456-789abcdef011`
+
+`TryParse` supports the `N`, `D`, `B`, `P`, and `X` formats. Parsing is case-insensitive and ignores leading and trailing whitespace. It returns `nil, false` when parsing fails. Any valid 128-bit value is accepted; UUID version and variant bits are not enforced.
 
 ## Snowflake
 
@@ -33,4 +39,4 @@ value := id.ToUint64()
 text := id.ToString()
 ```
 
-> GUIDs and Snowflake IDs are identifiers, not cryptographically secure random values. Do not use them directly as access tokens, passwords, or secrets.
+> GUIDs and Snowflake IDs are identifiers and should not be used directly as access tokens, passwords, or secrets. The text and binary forms of a UUID v7 expose its 48-bit timestamp.
